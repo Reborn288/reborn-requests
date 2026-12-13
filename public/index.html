@@ -73,7 +73,12 @@
 
       <div class="card">
         <div class="row head-row">
-          <h2>Peticiones</h2>
+          <h2>Peticiones <span id="list-count" class="muted small"></span></h2>
+          <div class="seg" role="group" aria-label="Tipo">
+            <button type="button" data-list-type="" aria-pressed="true">Todo</button>
+            <button type="button" data-list-type="movie" aria-pressed="false">Películas</button>
+            <button type="button" data-list-type="series" aria-pressed="false">Series</button>
+          </div>
           <div class="seg" role="group" aria-label="Lista">
             <button type="button" data-list="open" aria-pressed="true">Abiertas</button>
             <button type="button" data-list="done" aria-pressed="false">Hechas</button>
@@ -82,6 +87,7 @@
         </div>
         <div id="list-msg"></div>
         <div id="list" class="grid"></div>
+        <button id="list-more" type="button" class="outline mt hidden">Mostrar más</button>
       </div>
 
       <details id="collab" class="card">

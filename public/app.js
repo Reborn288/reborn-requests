@@ -11,6 +11,10 @@ let token = localStorage.getItem(TOKEN_KEY) ?? "";
 let me = null;
 let kind = "movie";
 let listKind = "open";
+/** "" (all), "movie" or "series". */
+let listType = "";
+/** Requests shown so far in the list (it grows with «Mostrar más»). */
+let shown = 0;
 /** The title being asked for: { kind, tmdb_id, title, year, poster, status, seasons }. */
 let picked = null;
 /** The server checks Reborn: titles it has show as available and cannot be asked for. */
@@ -267,7 +271,8 @@ function closePick() {
 // ───── list ─────
 
 const DECISIONS = [
-  ["approved", "Aceptar", ""],
+  ["in_progress", "En curso", ""],
+  ["approved", "Aceptar", "outline"],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
@@ -291,12 +296,13 @@ async function decide(x, status) {
 }
 
 function item(x) {
-  const open = x.status === "pending" || x.status === "approved";
+  const open = x.status === "pending" || x.status === "approved" || x.status === "in_progress";
   const vote = open ? el("button", { type: "button", class: "outline", title: "Votar" }, `▲ ${x.votes}`) : chip(`▲ ${x.votes}`);
   if (open) vote.addEventListener("click", () => ask(x.type, x.tmdb_id, x.season, x.episode, vote));
   const by = [
     x.nick ? `pedida por ${x.nick}` : null,
-    x.handled_by && x.status !== "pending" ? `${x.status === "approved" ? "aceptada" : x.status === "done" ? "hecha" : "rechazada"} por ${x.handled_by}` : null,
+    x.source ? `falta respecto a ${x.source}` : null,
+    x.handled_by && x.status !== "pending" ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}` : null,
   ].filter(Boolean);
   const actions = me
     ? el(
@@ -321,13 +327,20 @@ function item(x) {
   );
 }
 
-async function loadList() {
+/** Loads the list from the start, or the next page when `more`. */
+async function loadList(more = false) {
+  const offset = more ? shown : 0;
   try {
-    const r = await call("GET", `/api/requests?status=${listKind}`);
+    const r = await call("GET", `/api/requests?status=${listKind}${listType ? `&type=${listType}` : ""}&offset=${offset}`);
     const empty = { open: "Todavía no hay peticiones.", done: "Todavía no hay nada hecho.", rejected: "No hay peticiones rechazadas." }[listKind];
-    $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(item)));
+    shown = offset + r.items.length;
+    if (more) $("list").append(...r.items.map(item));
+    else $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(item)));
+    $("list-count").textContent = r.total ? `${r.total}` : "";
+    $("list-more").classList.toggle("hidden", shown >= r.total);
   } catch (e) {
-    $("list").replaceChildren(el("p", { class: "muted" }, errText(e)));
+    if (!more) $("list").replaceChildren(el("p", { class: "muted" }, errText(e)));
+    else notice($("list-msg"), errText(e), false);
   }
 }
 
@@ -375,6 +388,14 @@ for (const b of document.querySelectorAll("[data-kind]")) {
   });
 }
 for (const b of document.querySelectorAll("[data-list]")) b.addEventListener("click", () => selectList(b.dataset.list));
+for (const b of document.querySelectorAll("[data-list-type]")) {
+  b.addEventListener("click", () => {
+    listType = b.dataset.listType;
+    for (const o of document.querySelectorAll("[data-list-type]")) o.setAttribute("aria-pressed", String(o === b));
+    loadList();
+  });
+}
+$("list-more").addEventListener("click", () => loadList(true));
 
 $("q").addEventListener("input", () => {
   clearTimeout(typingTimer);
@@ -441,4 +462,4 @@ call("GET", "/api/info")
     $("link-form").classList.toggle("hidden", i.search);
   })
   .catch(() => $("link-form").classList.remove("hidden"));
-checkToken().then(loadList);
+checkToken().then(() => loadList());

@@ -10,7 +10,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { checkTarget, type Target, InvalidError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
+import { checkTarget, type Target, InvalidError, NotFoundError, OPEN, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
 import { episodeHave, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
 import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
@@ -146,6 +146,7 @@ function view(r: RequestRow) {
     poster: posterUrl(r.poster_path),
     note: r.note,
     handled_by: r.handled_by,
+    source: r.source,
     created_at: r.created_at,
     updated_at: r.updated_at,
   };
@@ -356,8 +357,15 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     }
     if (path === "/api/requests" && m === "GET") {
       const which = url.searchParams.get("status") ?? "open";
-      const statuses: Status[] = which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : ["pending", "approved"];
-      const { items, total } = store.listRequests({ statuses, limit: 200 });
+      const statuses: Status[] = which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : [...OPEN];
+      const type = url.searchParams.get("type");
+      const offset = Number(url.searchParams.get("offset") ?? 0);
+      const { items, total } = store.listRequests({
+        statuses,
+        kind: type === "movie" || type === "series" ? type : undefined,
+        limit: 200,
+        offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
+      });
       return send(res, 200, { total, items: items.map(view) });
     }
     if (path === "/api/requests" && m === "POST") {
@@ -435,7 +443,13 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
           const st = url.searchParams.get("status") ?? "pending";
           const statuses = (st === "all" ? [...STATUSES] : st.split(",")).filter((x): x is Status => STATUSES.includes(x as Status));
           const kind = url.searchParams.get("type");
-          const { items, total } = store.listRequests({ statuses, kind: kind === "movie" || kind === "series" ? kind : undefined, limit: 500 });
+          const offset = Number(url.searchParams.get("offset") ?? 0);
+          const { items, total } = store.listRequests({
+            statuses,
+            kind: kind === "movie" || kind === "series" ? kind : undefined,
+            limit: 500,
+            offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
+          });
           return send(res, 200, { total, pending: store.pendingCount(), items: items.map(view) });
         }
         if (parts.length === 2 && m === "POST") {

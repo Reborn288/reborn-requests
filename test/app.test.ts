@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
 import { ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
@@ -442,4 +443,90 @@ describe("without TMDB", () => {
     assert.equal((await req(e.base, "POST", "/api/admin/login", { body: { password: PW } })).status, 429);
     assert.equal((await req(e.base, "GET", "/api/me", { auth: "rq_x" })).status, 429);
   });
+});
+
+describe("imported missing titles and «En curso»", () => {
+  let e: Env;
+  before(async () => (e = await start(false, fakeBase, true)));
+  after(() => stop(e));
+
+  test("an import adds pending requests without votes that do not block the public", async () => {
+    const items: Parameters<Store["importMissing"]>[1] = Array.from({ length: 2100 }, (_, i) => ({
+      target: { kind: "movie", tmdbId: 5000 + i, season: null, episode: null },
+      info: { title: `Película ${i}`, year: 2001, poster_path: null },
+      note: "Enlaces caídos",
+    }));
+    items.push({ target: { kind: "series", tmdbId: 77, season: 2, episode: null }, info: { title: "Serie", year: 2010, poster_path: null }, note: "Faltan E03, E05–E07" });
+    assert.equal(e.store.importMissing("Moria", items), 2101);
+    // again: nothing new
+    assert.equal(e.store.importMissing("Moria", items.slice(0, 5)), 0);
+    // over MAX_PENDING imported, the public can still ask, and it goes first (it has a vote)
+    const asked = await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 42 }, from: "10.0.0.1" });
+    assert.equal(asked.status, 201);
+    assert.equal(asked.body.request.source, null);
+    const page1 = await req(e.base, "GET", "/api/requests");
+    assert.equal(page1.body.total, 2102);
+    assert.equal(page1.body.items.length, 200);
+    assert.equal(page1.body.items[0].tmdb_id, 42);
+    assert.equal(page1.body.items[1].source, "Moria");
+    assert.equal(page1.body.items[1].votes, 0);
+    const last = await req(e.base, "GET", "/api/requests?offset=2100");
+    assert.equal(last.body.items.length, 2);
+    const series = await req(e.base, "GET", "/api/requests?type=series");
+    assert.equal(series.body.total, 1);
+    assert.equal(series.body.items[0].season, 2);
+    assert.equal(series.body.items[0].note, "Faltan E03, E05–E07");
+    // voting an imported one counts
+    const v = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 77, season: 2 }, from: "10.0.0.1" });
+    assert.equal(v.body.counted, true);
+    assert.equal(v.body.request.votes, 1);
+  });
+
+  test("a collaborator marks one «En curso»; it stays open and shows who", async () => {
+    const admin = await adminSession(e.base);
+    const ana = await newToken(e.base, admin, "Ana");
+    const id = (await req(e.base, "GET", "/api/requests?type=series")).body.items[0].id;
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: ana.token, body: { status: "in_progress" } })).status, 204);
+    const r = (await req(e.base, "GET", "/api/requests?type=series")).body.items[0];
+    assert.equal(r.status, "in_progress");
+    assert.equal(r.handled_by, "Ana");
+    // still takes votes
+    const v = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 77, season: 2 }, from: "10.0.0.9" });
+    assert.equal(v.body.counted, true);
+    const inProgress = await req(e.base, "GET", "/api/admin/requests?status=in_progress", { auth: admin });
+    assert.equal(inProgress.body.total, 1);
+  });
+});
+
+test("a database from before «En curso» keeps its requests and tokens", () => {
+  const dir = mkdtempSync(join(tmpdir(), "reborn-requests-"));
+  try {
+    const path = join(dir, "old.db");
+    const old = new DatabaseSync(path);
+    old.exec(`CREATE TABLE tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL, last_used_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE requests (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+        tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0), season INTEGER NOT NULL DEFAULT -1, episode INTEGER NOT NULL DEFAULT -1,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','done')),
+        votes INTEGER NOT NULL DEFAULT 1, nick TEXT, title TEXT, year INTEGER, poster_path TEXT, note TEXT, handled_by TEXT,
+        handled_by_token INTEGER REFERENCES tokens(id) ON DELETE SET NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        UNIQUE (kind, tmdb_id, season, episode));
+      CREATE INDEX requests_status ON requests(status, votes DESC);
+      INSERT INTO tokens (label, hash, created_at) VALUES ('Luis', 'h', 1);
+      INSERT INTO requests (kind, tmdb_id, status, votes, title, handled_by, handled_by_token, created_at, updated_at)
+        VALUES ('movie', 78, 'approved', 3, 'Blade Runner', 'Luis', 1, 1, 1);
+      PRAGMA user_version = 1;`);
+    old.close();
+    const s = new Store(path);
+    const r = s.listRequests({ statuses: ["approved"] }).items[0]!;
+    assert.equal(r.title, "Blade Runner");
+    assert.equal(r.votes, 3);
+    assert.equal(r.source, null);
+    assert.equal(s.listTokens()[0]!.handled, 1);
+    s.setStatus(r.id, "in_progress", undefined, { label: "Luis", token: 1 });
+    assert.equal(s.getRequest(r.id)!.status, "in_progress");
+    s.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

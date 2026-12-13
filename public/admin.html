@@ -31,6 +31,7 @@
             <div class="seg" role="group" aria-label="Estado">
               <button type="button" data-status="pending" aria-pressed="true">Pendientes</button>
               <button type="button" data-status="approved" aria-pressed="false">Aceptadas</button>
+              <button type="button" data-status="in_progress" aria-pressed="false">En curso</button>
               <button type="button" data-status="done" aria-pressed="false">Hechas</button>
               <button type="button" data-status="rejected" aria-pressed="false">Rechazadas</button>
               <button type="button" data-status="all" aria-pressed="false">Todas</button>
@@ -39,6 +40,7 @@
           <p class="muted small">Los colaboradores aceptan y marcan como hechas las peticiones desde la página pública (con su token). Aquí puedes hacer lo mismo y además borrar.</p>
           <div id="msg"></div>
           <ul id="requests" class="list"></ul>
+          <button id="requests-more" type="button" class="outline mt hidden">Mostrar más</button>
         </div>
 
         <div class="card">

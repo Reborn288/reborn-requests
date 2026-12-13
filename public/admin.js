@@ -27,7 +27,8 @@ function logout() {
 }
 
 const ACTIONS = [
-  ["approved", "Aceptar", ""],
+  ["in_progress", "En curso", ""],
+  ["approved", "Aceptar", "outline"],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
@@ -48,12 +49,18 @@ async function setStatus(id, s) {
   }
 }
 
-async function loadRequests() {
+/** Requests shown so far (the list grows with «Mostrar más»). */
+let shown = 0;
+
+async function loadRequests(more = false) {
+  const offset = more ? shown : 0;
   try {
-    const r = await api("GET", `/api/admin/requests?status=${status}`);
+    const r = await api("GET", `/api/admin/requests?status=${status}&offset=${offset}`);
     document.querySelector('[data-status="pending"]').textContent = `Pendientes · ${r.pending}`;
-    $("requests").replaceChildren(
-      ...(r.items.length === 0
+    shown = offset + r.items.length;
+    $("requests-more").classList.toggle("hidden", shown >= r.total);
+    $("requests")[more ? "append" : "replaceChildren"](
+      ...(r.items.length === 0 && !more
         ? [el("li", { class: "muted" }, "No hay peticiones aquí.")]
         : r.items.map((x) => {
             const del = el("button", { type: "button", class: "danger", title: "Borrar" }, "Borrar");
@@ -86,7 +93,8 @@ async function loadRequests() {
                   ` · TMDB ${x.tmdb_id} · `,
                   tmdbLink(x),
                   x.nick ? ` · pedida por ${x.nick}` : "",
-                  x.handled_by && x.status !== "pending" ? ` · decidida por ${x.handled_by}` : "",
+                  x.source ? ` · falta respecto a ${x.source}` : "",
+                  x.handled_by && x.status !== "pending" ? ` · ${x.status === "in_progress" ? "en curso" : "decidida"} por ${x.handled_by}` : "",
                   ` · ${date(x.created_at)}`,
                 ),
                 x.note ? el("div", { class: "small" }, x.note) : null,
@@ -153,6 +161,7 @@ $("login-form").addEventListener("submit", async (e) => {
   }
 });
 $("logout").addEventListener("click", logout);
+$("requests-more").addEventListener("click", () => loadRequests(true));
 for (const b of document.querySelectorAll("[data-status]")) {
   b.addEventListener("click", () => {
     status = b.dataset.status;
