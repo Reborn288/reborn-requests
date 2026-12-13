@@ -3,14 +3,31 @@
 //
 // Anyone may search, ask and vote (no account; limited per address, in
 // memory). Collaborators send their token as `Authorization: Bearer rq_…` to
-// accept, reject or mark requests as done. The admin logs in with the
+// accept, reject or mark requests as done. Uploaders send their Reborn worker
+// token instead (checked against the copy in `workers`): they take requests
+// («En curso»), let them go, and report what they uploaded so the requests
+// it answers close by themselves. The admin logs in with the
 // password (session id kept in memory) to manage tokens. No cookies are used,
 // so there is nothing to forge across sites (no CSRF).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { checkTarget, type Target, InvalidError, NotFoundError, OPEN, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
+import {
+  checkTarget,
+  type Target,
+  InvalidError,
+  NotFoundError,
+  OPEN,
+  STATUSES,
+  type Info,
+  type Kind,
+  type RequestRow,
+  type Status,
+  Store,
+  TakenError,
+  type Who,
+} from "./db.ts";
 import { episodeHave, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
 import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
@@ -18,7 +35,19 @@ export interface Config {
   adminPassword: string;
   trustProxy: boolean;
   publicDir: string;
+  /** How often to check «En curso» requests against Reborn; 0/absent = never (tests call `sweep`). */
+  sweepMs?: number;
 }
+
+/** The HTTP server plus the periodic check, which tests run by hand. */
+export type App = Server & { sweep(): Promise<number> };
+
+/** Statuses an uploader may set: take it, let it go, or say it is done. */
+const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "approved", "done"];
+/** Uploads reported per hour and uploader. */
+export const UPLOADS_PER_HOUR = 600;
+/** «En curso» requests checked against Reborn per sweep. */
+const SWEEP_BATCH = 40;
 
 const BODY_MAX = 4 * 1024;
 const SESSION_TTL_MS = 12 * 3600_000;
@@ -130,9 +159,10 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   throw new HttpError(400, "invalid", "invalid JSON");
 }
 
-/** What clients see of a request. */
-function view(r: RequestRow) {
+/** What clients see of a request; `mine` only for a signed-in caller. */
+function view(r: RequestRow, me?: Who) {
   return {
+    ...(me ? { mine: r.handled_by_worker ? r.handled_by_worker === me.worker : r.handled_by_token !== null && r.handled_by_token === me.token } : {}),
     id: r.id,
     type: r.kind,
     tmdb_id: r.tmdb_id,
@@ -152,12 +182,13 @@ function view(r: RequestRow) {
   };
 }
 
-export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Reborn({ apiBase: null, timeoutMs: 5000 })): Server {
+export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Reborn({ apiBase: null, timeoutMs: 5000 })): App {
   const adminHash = createHash("sha256").update(cfg.adminPassword).digest();
   const sessions = new Map<string, number>();
   const authFailures = new Limiter(AUTH_WINDOW_MS, AUTH_FAILURES);
   const searches = new Limiter(60_000, SEARCHES_PER_MINUTE);
   const asks = new Limiter(86_400_000, ASKS_PER_DAY);
+  const uploads = new Limiter(3600_000, UPLOADS_PER_HOUR);
   /** "address|title" already counted today: one vote per address, title and day. */
   let voted = { day: -1, seen: new Set<string>() };
   const firstVote = (ip: string, key: string) => {
@@ -202,15 +233,17 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     return h.startsWith("Bearer ") ? h.slice(7).trim() : "";
   };
 
-  const collaborator = (req: IncomingMessage) => {
+  /** A collaborator (`rq_` token) or an uploader (Reborn worker token). */
+  const collaborator = (req: IncomingMessage): Who => {
     const ip = ipOf(req);
     if (authFailures.blocked(ip)) throw new HttpError(429, "rate_limited", "too many failed attempts; wait a while");
-    const me = store.authenticate(bearer(req));
-    if (!me) {
-      authFailures.hit(ip);
-      throw new HttpError(401, "unauthorized", "invalid or revoked token");
-    }
-    return me;
+    const token = bearer(req);
+    const c = store.authenticate(token);
+    if (c) return { label: c.label, token: c.id, worker: null };
+    const w = store.authenticateWorker(token);
+    if (w) return { label: w.nick, token: null, worker: w.id };
+    authFailures.hit(ip);
+    throw new HttpError(401, "unauthorized", "invalid or revoked token");
   };
 
   const admin = (req: IncomingMessage) => {
@@ -252,6 +285,50 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       console.warn("Reborn check failed:", (e as Error).message);
       return false;
     }
+  };
+
+  const targetOf = (r: RequestRow): Target => ({ kind: r.kind, tmdbId: r.tmdb_id, season: r.season, episode: r.episode });
+
+  /**
+   * An uploader published `kind`/`tmdbId` (for a series, `season` and its
+   * `episodes`; none = a season pack). The film or the exact episodes close
+   * at once; a season or a whole series closes only when Reborn now has all
+   * of it, and otherwise is taken («En curso») by the uploader unless it is
+   * already someone's.
+   */
+  const reportUpload = async (me: Who, kind: Kind, tmdbId: number, season: number | null, episodes: number[]) => {
+    reborn.forget(kind, tmdbId);
+    const closed: number[] = [];
+    const taken: number[] = [];
+    const open = store.listRequests({ statuses: [...OPEN], kind, tmdbIds: [tmdbId], limit: 500 }).items;
+    for (const r of open) {
+      let exact: boolean;
+      if (kind === "movie") exact = true;
+      else if (r.season === null) exact = false;
+      else if (r.season !== season) continue;
+      else if (r.episode !== null) {
+        if (episodes.length > 0 && !episodes.includes(r.episode)) continue;
+        exact = true;
+      } else exact = episodes.length === 0;
+      if (exact || (await inReborn(targetOf(r)))) {
+        if (store.closeDone(r.id, me)) closed.push(r.id);
+      } else if (r.status !== "in_progress") {
+        store.setStatus(r.id, "in_progress", undefined, me);
+        taken.push(r.id);
+      }
+    }
+    return { closed, taken };
+  };
+
+  let sweepFrom = 0;
+  /** Closes «En curso» requests Reborn now has, a batch per call. Returns how many. */
+  const sweep = async (): Promise<number> => {
+    if (!reborn.enabled) return 0;
+    const batch = store.inProgress(sweepFrom, SWEEP_BATCH);
+    sweepFrom = batch.length < SWEEP_BATCH ? 0 : batch[batch.length - 1]!.id;
+    let n = 0;
+    for (const r of batch) if ((await inReborn(targetOf(r))) && store.closeDone(r.id)) n++;
+    return n;
   };
 
   /** Title details from TMDB for a new request; null info when TMDB is off or down. */
@@ -356,17 +433,27 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       });
     }
     if (path === "/api/requests" && m === "GET") {
+      // signed in (optional): each item says whether it is the caller's
+      const me = req.headers.authorization ? collaborator(req) : undefined;
       const which = url.searchParams.get("status") ?? "open";
-      const statuses: Status[] = which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : [...OPEN];
+      const statuses: Status[] =
+        which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : which === "in_progress" ? ["in_progress"] : [...OPEN];
       const type = url.searchParams.get("type");
       const offset = Number(url.searchParams.get("offset") ?? 0);
+      const tmdb = url.searchParams.get("tmdb");
+      const tmdbIds = tmdb === null ? undefined : [...new Set(tmdb.split(",").filter(Boolean).map(Number))];
+      if (tmdbIds && (tmdbIds.length === 0 || tmdbIds.length > 200 || tmdbIds.some((n) => !Number.isInteger(n) || n <= 0))) {
+        throw new HttpError(400, "invalid", "1 to 200 TMDB ids");
+      }
       const { items, total } = store.listRequests({
         statuses,
         kind: type === "movie" || type === "series" ? type : undefined,
-        limit: 200,
+        tmdbIds,
+        q: url.searchParams.get("q") ?? undefined,
+        limit: tmdbIds ? 500 : 200,
         offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
       });
-      return send(res, 200, { total, items: items.map(view) });
+      return send(res, 200, { total, items: items.map((r) => view(r, me)) });
     }
     if (path === "/api/requests" && m === "POST") {
       const ip = ipOf(req);
@@ -393,14 +480,31 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     // ───── collaborators ─────
     if (path === "/api/me" && m === "GET") {
       const me = collaborator(req);
-      return send(res, 200, { label: me.label });
+      return send(res, 200, me.worker ? { label: me.label, uploader: true } : { label: me.label });
+    }
+    if (path === "/api/uploads" && m === "POST") {
+      const me = collaborator(req);
+      if (!uploads.hit(me.worker ?? `t${me.token}`)) throw new HttpError(429, "rate_limited", "too many uploads reported; wait a while");
+      const b = await readJson(req);
+      const kind = parseKind(b.type);
+      const tmdbId = Number(b.tmdb_id);
+      const season = b.season === undefined || b.season === null ? null : Number(b.season);
+      const raw = b.episodes ?? [];
+      if (!Array.isArray(raw) || raw.length > 500) throw new HttpError(400, "invalid", "episodes must be a list");
+      const episodes = [...new Set(raw.map(Number))];
+      checkTarget({ kind, tmdbId, season, episode: null });
+      if (kind === "series" && season === null) throw new HttpError(400, "invalid", "a series upload needs its season");
+      if (kind === "movie" && episodes.length > 0) throw new HttpError(400, "invalid", "a film has no episodes");
+      for (const e of episodes) checkTarget({ kind, tmdbId, season, episode: e });
+      return send(res, 200, await reportUpload(me, kind, tmdbId, season, episodes));
     }
     const decide = path.match(/^\/api\/requests\/(\d+)\/status$/);
     if (decide && m === "POST") {
       const me = collaborator(req);
       const b = await readJson(req);
       if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-      store.setStatus(parseId(decide[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: me.label, token: me.id });
+      if (me.worker && !UPLOADER_STATUSES.includes(b.status as Status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
+      store.setStatus(parseId(decide[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), me);
       return send(res, 204, undefined);
     }
 
@@ -450,12 +554,12 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
             limit: 500,
             offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
           });
-          return send(res, 200, { total, pending: store.pendingCount(), items: items.map(view) });
+          return send(res, 200, { total, pending: store.pendingCount(), items: items.map((r) => view(r)) });
         }
         if (parts.length === 2 && m === "POST") {
           const b = await readJson(req);
           if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null });
+          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null, admin: true });
           return send(res, 204, undefined);
         }
         if (parts.length === 2 && m === "DELETE") {
@@ -467,14 +571,29 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     throw new HttpError(404, "not_found", "not found");
   }
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     route(req, res).catch((e: unknown) => {
       if (res.headersSent) return res.end();
       if (e instanceof HttpError) return send(res, e.status, { error: e.message, code: e.code });
+      if (e instanceof TakenError) return send(res, 409, { error: "someone else is on it", code: "taken" });
       if (e instanceof InvalidError) return send(res, 400, { error: e.message, code: "invalid" });
       if (e instanceof NotFoundError) return send(res, 404, { error: "not found", code: "not_found" });
       console.error("internal error:", e);
       send(res, 500, { error: "internal error", code: "internal" });
     });
   });
+  if (cfg.sweepMs && cfg.sweepMs > 0) {
+    let running = false;
+    const timer = setInterval(() => {
+      if (running) return;
+      running = true;
+      sweep()
+        .then((n) => n > 0 && console.log(`${n} «En curso» request(s) closed: Reborn has them now`))
+        .catch((e: unknown) => console.warn("sweep failed:", (e as Error).message))
+        .finally(() => (running = false));
+    }, cfg.sweepMs);
+    timer.unref();
+    server.on("close", () => clearInterval(timer));
+  }
+  return Object.assign(server, { sweep });
 }

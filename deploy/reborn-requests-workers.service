@@ -1,0 +1,8 @@
+[Unit]
+Description=reborn-requests: copia los workers del coordinador (subidores)
+After=reborn-requests.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/reborn-requests/deploy/export-workers.sh
+PrivateTmp=true

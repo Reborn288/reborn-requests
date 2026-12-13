@@ -1,10 +1,11 @@
 # reborn-requests
 
 Web de peticiones de películas y series para los colaboradores de reborn.
-Es **independiente del coordinador**: no comparte código ni datos con él. Lo
-único que hace, si se configura `REBORN_API_BASE`, es leer su API Newznab
-pública (la misma que usa cualquier cliente, sin token) para marcar lo que
-Reborn ya tiene y no dejar pedirlo. Se despliega aparte (pensada para
+Va aparte del coordinador y no comparte código con él. Lo que toma de Reborn:
+si se configura `REBORN_API_BASE`, su API Newznab pública (la misma que usa
+cualquier cliente, sin token) para marcar lo que ya tiene y no dejar pedirlo;
+y una copia de los workers (id, nick y hash del token) para que los
+subidores entren con su token de Reborn desde la app. Se despliega aparte (pensada para
 `https://peticiones.reborn.dns.army`; también responde en el antiguo
 `https://reborn-peticiones.duckdns.org`).
 
@@ -14,12 +15,18 @@ Reborn ya tiene y no dejar pedirlo. Se despliega aparte (pensada para
 - **Colaboradores**: en la misma página entran con un token propio de esta
   web (`rq_…`) y aceptan, rechazan o marcan como hechas las peticiones, con
   una nota opcional. Queda a la vista quién lo decidió.
+- **Subidores**: desde la app de Reborn, con el token de su worker (solo los
+  que tienen nick). Ven las peticiones, se quedan una («En curso», nadie más
+  la puede tocar salvo el admin), la sueltan o la dan por hecha. Al terminar
+  una subida la app lo avisa (`POST /api/uploads`): la película o los
+  episodios exactos se cierran; una temporada o serie, solo cuando Reborn
+  la tiene completa, y si no pasa a «En curso» de quien subió.
 - **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Crea y
   revoca los tokens de los colaboradores y puede hacer lo mismo que ellos con
   las peticiones, además de borrarlas.
 
-Pedir algo no crea nada en el coordinador: «hecha» lo marca un colaborador
-a mano.
+Pedir algo no crea nada en el coordinador. Cada `SWEEP_MINUTES` la web
+revisa las «En curso» contra Reborn y cierra las que ya tiene.
 
 ## Requisitos
 
@@ -44,6 +51,7 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 | `TMDB_API_KEY` | vacía | activa la búsqueda por título y los títulos/portadas; sin ella se pide pegando el enlace de TMDB |
 | `TMDB_LANGUAGE` | `es-ES` | idioma de los títulos |
 | `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://coordinator.reborn.dns.army`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab pública (`/api`), sin token; si no responde, se puede pedir igual |
+| `SWEEP_MINUTES` | `15` | cada cuánto se cierran las «En curso» que Reborn ya tiene (`0` = nunca) |
 
 ## Límites y seguridad
 
@@ -76,6 +84,18 @@ sudo chmod 600 /etc/reborn-requests/requests.env
 sudo cp deploy/reborn-requests.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now reborn-requests
 ```
+
+Subidores: copia de los workers del coordinador cada 5 min (lee su base
+como su usuario y en solo lectura; necesita `sqlite3`):
+
+```sh
+sudo cp -r deploy /opt/reborn-requests/
+sudo cp deploy/reborn-requests-workers.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now reborn-requests-workers.timer
+```
+
+Un worker nuevo, revocado o que cambia de nick se nota en ≤5 min. A la web
+llega el token del worker (mismo servidor y mismo dueño); solo guarda su hash.
 
 Añade `deploy/Caddyfile.snippet` al Caddyfile y recarga Caddy
 (`sudo systemctl reload caddy`). El dominio de DuckDNS debe apuntar a la IP

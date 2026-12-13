@@ -1,6 +1,7 @@
 // End-to-end over HTTP against a local fake of the TMDB API (nothing is sent
 // to TMDB). Run with `npm test`.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -8,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { type App, ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
 import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
@@ -70,7 +71,7 @@ const listen = (s: Server) =>
 
 interface Env {
   base: string;
-  server: Server;
+  server: App;
   store: Store;
   dir: string;
 }
@@ -495,6 +496,105 @@ describe("imported missing titles and «En curso»", () => {
     assert.equal(v.body.counted, true);
     const inProgress = await req(e.base, "GET", "/api/admin/requests?status=in_progress", { auth: admin });
     assert.equal(inProgress.body.total, 1);
+  });
+});
+
+describe("uploaders with their Reborn worker token", () => {
+  let e: Env;
+  let rb: Server;
+  before(async () => {
+    rb = fakeReborn();
+    e = await start(true, fakeBase, true, await listen(rb));
+  });
+  after(async () => {
+    await stop(e);
+    await new Promise((ok) => rb.close(ok));
+  });
+  const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+  const ANA = "a".repeat(64);
+  const LUIS = "b".repeat(64);
+  const NONICK = "c".repeat(64);
+  const ask = async (body: object, from: string) => {
+    const r = await req(e.base, "POST", "/api/requests", { body, from });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    return r.body.request.id as number;
+  };
+  const status = (id: number) => e.store.getRequest(id)!;
+
+  test("sign in, take, let go, report uploads; the sweep closes what Reborn has", async () => {
+    const workers = [
+      { id: "w-ana", nick: "ana", token_hash: sha(ANA) },
+      { id: "w-luis", nick: "luis", token_hash: sha(LUIS) },
+      { id: "w-none", nick: null as unknown as string, token_hash: sha(NONICK) },
+    ];
+    assert.equal(e.store.replaceWorkers(workers), 2, "workers without a nick are left out");
+    assert.throws(() => e.store.replaceWorkers([{ id: "x", nick: "x", token_hash: "nothex" }]));
+    assert.deepEqual((await req(e.base, "GET", "/api/me", { auth: ANA })).body, { label: "ana", uploader: true });
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: NONICK })).status, 401);
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: "d".repeat(64) })).status, 401);
+
+    const film = await ask({ type: "movie", tmdb_id: 335984 }, "10.5.0.1");
+    const ep5 = await ask({ type: "series", tmdb_id: 1399, season: 2, episode: 5 }, "10.5.0.2");
+    const s2 = await ask({ type: "series", tmdb_id: 1399, season: 2 }, "10.5.0.3");
+    const whole = await ask({ type: "series", tmdb_id: 1399 }, "10.5.0.4");
+
+    // Ana takes the film; Luis cannot change it, nor reject anything
+    const set = (auth: string, id: number, st: string) => req(e.base, "POST", `/api/requests/${id}/status`, { auth, body: { status: st } });
+    assert.equal((await set(ANA, film, "in_progress")).status, 204);
+    assert.equal(status(film).handled_by, "ana");
+    const other = await set(LUIS, film, "done");
+    assert.equal(other.status, 409);
+    assert.equal(other.body.code, "taken");
+    assert.equal((await set(LUIS, ep5, "rejected")).status, 403);
+    // a collaborator token cannot take it from her either; the admin can
+    const admin = await adminSession(e.base);
+    const col = await newToken(e.base, admin, "Col");
+    assert.equal((await set(col.token, film, "approved")).status, 409);
+
+    // signed in, the list says which are mine; anonymous lists do not
+    const mine = await req(e.base, "GET", "/api/requests?type=movie", { auth: ANA });
+    assert.equal(mine.body.items.find((x: { id: number }) => x.id === film).mine, true);
+    assert.equal((await req(e.base, "GET", "/api/requests?type=movie", { auth: LUIS })).body.items[0].mine, false);
+    assert.equal("mine" in (await req(e.base, "GET", "/api/requests?type=movie")).body.items[0], false);
+    // filters: by TMDB id and by title
+    const by = await req(e.base, "GET", "/api/requests?tmdb=1399,42");
+    assert.deepEqual(by.body.items.map((x: { id: number }) => x.id).sort(), [ep5, s2, whole].sort());
+    assert.equal((await req(e.base, "GET", "/api/requests?tmdb=abc")).status, 400);
+    assert.equal((await req(e.base, "GET", "/api/requests?q=2049")).body.items[0].id, film);
+
+    // Ana lets it go; Luis uploads the film: closed as his
+    assert.equal((await set(ANA, film, "approved")).status, 204);
+    const up = (auth: string, body: object) => req(e.base, "POST", "/api/uploads", { auth, body });
+    assert.deepEqual((await up(LUIS, { type: "movie", tmdb_id: 335984 })).body, { closed: [film], taken: [] });
+    assert.equal(status(film).status, "done");
+    assert.equal(status(film).handled_by, "luis");
+
+    // Ana uploads S02E05: the episode closes; the season and the series are not
+    // complete in Reborn, so they become hers
+    const r = await up(ANA, { type: "series", tmdb_id: 1399, season: 2, episodes: [5] });
+    assert.deepEqual(r.body.closed, [ep5]);
+    assert.deepEqual([...r.body.taken].sort(), [s2, whole].sort());
+    assert.equal(status(s2).status, "in_progress");
+    assert.equal(status(s2).handled_by, "ana");
+    // Luis uploading another episode does not take them from her
+    assert.deepEqual((await up(LUIS, { type: "series", tmdb_id: 1399, season: 2, episodes: [6] })).body, { closed: [], taken: [] });
+    assert.equal(status(s2).handled_by, "ana");
+
+    assert.equal((await up(ANA, { type: "series", tmdb_id: 1399 })).status, 400, "a series upload needs its season");
+    assert.equal((await up(ANA, { type: "movie", tmdb_id: 1, episodes: [1] })).status, 400);
+    assert.equal((await req(e.base, "POST", "/api/uploads", { body: { type: "movie", tmdb_id: 1 } })).status, 401);
+
+    // the sweep closes an «En curso» request Reborn has (inside the S1 pack), not the others
+    const inPack = e.store.submit({ kind: "series", tmdbId: 1399, season: 1, episode: 4 }, null, { title: null, year: null, poster_path: null }, true).request.id;
+    e.store.setStatus(inPack, "in_progress", undefined, { label: "ana", token: null, worker: "w-ana" });
+    assert.equal(await e.server.sweep(), 1);
+    assert.equal(status(inPack).status, "done");
+    assert.equal(status(inPack).handled_by, "ana", "whoever had it keeps it");
+    assert.equal(status(s2).status, "in_progress");
+
+    // a worker revoked in the coordinator is gone at the next import
+    e.store.replaceWorkers(workers.filter((w) => w.id !== "w-ana"));
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: ANA })).status, 401);
   });
 });
 

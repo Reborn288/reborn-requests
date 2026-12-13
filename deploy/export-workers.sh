@@ -1,0 +1,22 @@
+#!/bin/sh
+# Copies the coordinator's workers (id, nick, token hash; not revoked, with a
+# nick) into the request site, so uploaders sign in there with their Reborn
+# worker token. Run as root by reborn-requests-workers.timer. The coordinator
+# database is read as its own user and read-only, so no file of it ever ends
+# up owned by root.
+set -eu
+COORD_USER=${COORD_USER:-reborn}
+COORD_DB=${COORD_DB:-/hdd/reborn/coordinator.db}
+REQ_USER=${REQ_USER:-reborn-requests}
+REQ_DB=${REQ_DB:-/var/lib/reborn-requests/requests.db}
+APP_DIR=${APP_DIR:-/opt/reborn-requests}
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+chown "root:$REQ_USER" "$tmp"
+chmod 640 "$tmp"
+runuser -u "$COORD_USER" -- sqlite3 -readonly -json "$COORD_DB" \
+  "SELECT id, nick, token_hash FROM workers WHERE revoked = 0 AND nick IS NOT NULL AND nick <> ''" >"$tmp"
+# no rows: sqlite3 prints nothing
+[ -s "$tmp" ] || echo '[]' >"$tmp"
+runuser -u "$REQ_USER" -- /usr/local/bin/node "$APP_DIR/src/import-workers.ts" "$REQ_DB" "$tmp"

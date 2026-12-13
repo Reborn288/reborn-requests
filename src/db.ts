@@ -76,6 +76,17 @@ const MIGRATIONS = [
    DROP TABLE requests;
    ALTER TABLE requests2 RENAME TO requests;
    CREATE INDEX requests_status ON requests(status, votes DESC);`,
+  // Uploaders sign in with their Reborn worker token: `workers` is a copy of
+  // the coordinator's (id, nick, token hash) for workers that are not revoked
+  // and have a nick, replaced whole by `src/import-workers.ts`. A request
+  // taken by one of them keeps its id in `handled_by_worker`.
+  `CREATE TABLE workers (
+     id TEXT PRIMARY KEY,
+     nick TEXT NOT NULL,
+     token_hash TEXT NOT NULL UNIQUE,
+     synced_at INTEGER NOT NULL
+   );
+   ALTER TABLE requests ADD COLUMN handled_by_worker TEXT;`,
 ];
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -83,6 +94,23 @@ export const hashToken = (t: string) => createHash("sha256").update(t).digest("h
 
 export class InvalidError extends Error {}
 export class NotFoundError extends Error {}
+/** The request is «En curso» with someone else. */
+export class TakenError extends Error {}
+
+/** Who changes a request: a collaborator token, an uploader (worker) or the admin. */
+export interface Who {
+  label: string;
+  token: number | null;
+  worker?: string | null;
+  admin?: boolean;
+}
+
+/** A worker copied from the coordinator. */
+export interface WorkerRow {
+  id: string;
+  nick: string;
+  token_hash: string;
+}
 
 export interface Info {
   title: string | null;
@@ -105,6 +133,10 @@ export interface RequestRow {
   poster_path: string | null;
   note: string | null;
   handled_by: string | null;
+  /** Collaborator token that last handled it (never sent to clients). */
+  handled_by_token: number | null;
+  /** Worker id that last handled it (never sent to clients). */
+  handled_by_worker: string | null;
   /** NULL = asked on the site; else where it was imported from (e.g. "moria"). */
   source: string | null;
   created_at: number;
@@ -121,7 +153,7 @@ export interface TokenRow {
 }
 
 const SELECT = `SELECT id, kind, tmdb_id, season, episode, status, votes, nick, title, year, poster_path, note,
-    handled_by, source, created_at, updated_at FROM requests`;
+    handled_by, handled_by_token, handled_by_worker, source, created_at, updated_at FROM requests`;
 
 function toRow(r: Record<string, unknown>): RequestRow {
   const season = Number(r.season);
@@ -141,10 +173,20 @@ function toRow(r: Record<string, unknown>): RequestRow {
     poster_path: s("poster_path"),
     note: s("note"),
     handled_by: s("handled_by"),
+    handled_by_token: r.handled_by_token == null ? null : Number(r.handled_by_token),
+    handled_by_worker: s("handled_by_worker"),
     source: s("source"),
     created_at: Number(r.created_at),
     updated_at: Number(r.updated_at),
   };
+}
+
+/** True when the request is «En curso» with someone other than `by`. */
+export function takenByOther(r: RequestRow, by: Who): boolean {
+  if (r.status !== "in_progress") return false;
+  if (r.handled_by_worker) return r.handled_by_worker !== (by.worker ?? null);
+  if (r.handled_by_token !== null) return r.handled_by_token !== by.token;
+  return false;
 }
 
 /** Trims, drops control characters and bounds free text. */
@@ -243,6 +285,44 @@ export class Store {
     if (this.db.prepare("UPDATE tokens SET revoked = 1 WHERE id = ?").run(id).changes === 0) throw new NotFoundError();
   }
 
+  // ───────── uploaders (workers copied from the coordinator) ─────────
+
+  /**
+   * Replaces the copy of the coordinator's workers (only those not revoked
+   * and with a nick). Returns how many were kept.
+   */
+  replaceWorkers(rows: WorkerRow[]): number {
+    const clean: WorkerRow[] = [];
+    for (const r of rows) {
+      const nick = cleanText(r.nick, MAX_NICK);
+      if (typeof r.id !== "string" || !r.id || r.id.length > 100) throw new InvalidError("invalid worker id");
+      if (typeof r.token_hash !== "string" || !/^[0-9a-f]{64}$/.test(r.token_hash)) throw new InvalidError("invalid token hash");
+      if (nick) clean.push({ id: r.id, nick, token_hash: r.token_hash });
+    }
+    const t = now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM workers");
+      const ins = this.db.prepare("INSERT OR IGNORE INTO workers (id, nick, token_hash, synced_at) VALUES (?, ?, ?, ?)");
+      let n = 0;
+      for (const r of clean) n += Number(ins.run(r.id, r.nick, r.token_hash, t).changes);
+      this.db.exec("COMMIT");
+      return n;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** Id and nick of the worker whose Reborn token this is. */
+  authenticateWorker(token: string): { id: string; nick: string } | null {
+    if (!/^[0-9a-f]{64}$/.test(token)) return null;
+    const r = this.db.prepare("SELECT id, nick FROM workers WHERE token_hash = ?").get(hashToken(token)) as
+      | { id: string; nick: string }
+      | undefined;
+    return r ? { id: String(r.id), nick: String(r.nick) } : null;
+  }
+
   // ───────── requests ─────────
 
   getRequest(id: number): RequestRow | null {
@@ -309,19 +389,37 @@ export class Store {
     }
   }
 
-  /** Requests in the given statuses, most voted first. */
-  listRequests(f: { statuses: Status[]; kind?: Kind; limit?: number; offset?: number }): { items: RequestRow[]; total: number } {
+  /**
+   * Requests in the given statuses, most voted first; optionally only some
+   * TMDB ids or titles containing `q`.
+   */
+  listRequests(f: { statuses: Status[]; kind?: Kind; tmdbIds?: number[]; q?: string; limit?: number; offset?: number }): {
+    items: RequestRow[];
+    total: number;
+  } {
     const statuses = f.statuses.filter((s) => STATUSES.includes(s));
     if (statuses.length === 0) return { items: [], total: 0 };
     const where = [`status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
+    const args: (string | number)[] = [];
     if (f.kind) where.push(`kind = '${f.kind === "series" ? "series" : "movie"}'`);
+    if (f.tmdbIds) {
+      const ids = f.tmdbIds.filter((n) => Number.isInteger(n) && n > 0);
+      if (ids.length === 0) return { items: [], total: 0 };
+      where.push(`tmdb_id IN (${ids.map(() => "?").join(",")})`);
+      args.push(...ids);
+    }
+    const q = cleanText(f.q, 100);
+    if (q) {
+      where.push("title LIKE ? ESCAPE '\\'");
+      args.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    }
     const w = where.join(" AND ");
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE ${w}`).get() as { n: number }).n);
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE ${w}`).get(...args) as { n: number }).n);
     const order = statuses.length === 1 && statuses[0] === "done" ? "updated_at DESC" : "votes DESC, created_at DESC";
     const items = (
       this.db
         .prepare(`${SELECT} WHERE ${w} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`)
-        .all(Math.min(Math.max(f.limit ?? 100, 0), 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
+        .all(...args, Math.min(Math.max(f.limit ?? 100, 0), 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
     ).map(toRow);
     return { items, total };
   }
@@ -336,20 +434,53 @@ export class Store {
     return out;
   }
 
-  /** Changes a request's status; `by` is who decided (a collaborator or the admin). */
-  setStatus(id: number, status: Status, note: string | undefined, by: { label: string; token: number | null }) {
+  /**
+   * Changes a request's status; `by` is who decided (a collaborator, an
+   * uploader or the admin). A request «En curso» with someone else can only
+   * be changed by them or the admin.
+   */
+  setStatus(id: number, status: Status, note: string | undefined, by: Who) {
     if (!STATUSES.includes(status)) throw new InvalidError("unknown status");
+    const cur = this.getRequest(id);
+    if (!cur) throw new NotFoundError();
+    if (!by.admin && takenByOther(cur, by)) throw new TakenError();
     const t = now();
     const reset = status === "pending";
-    const n =
-      note === undefined
-        ? this.db
-            .prepare("UPDATE requests SET status = ?, handled_by = ?, handled_by_token = ?, updated_at = ? WHERE id = ?")
-            .run(status, reset ? null : by.label, reset ? null : by.token, t, id)
-        : this.db
-            .prepare("UPDATE requests SET status = ?, note = ?, handled_by = ?, handled_by_token = ?, updated_at = ? WHERE id = ?")
-            .run(status, cleanText(note, MAX_NOTE), reset ? null : by.label, reset ? null : by.token, t, id);
-    if (n.changes === 0) throw new NotFoundError();
+    const worker = reset ? null : (by.worker ?? null);
+    const token = reset ? null : by.token;
+    const label = reset ? null : by.label;
+    if (note === undefined) {
+      this.db
+        .prepare("UPDATE requests SET status = ?, handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ? WHERE id = ?")
+        .run(status, label, token, worker, t, id);
+    } else {
+      this.db
+        .prepare("UPDATE requests SET status = ?, note = ?, handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ? WHERE id = ?")
+        .run(status, cleanText(note, MAX_NOTE), label, token, worker, t, id);
+    }
+  }
+
+  /**
+   * Marks an open request as done because Reborn has it now. With `by`, it
+   * is recorded as theirs (an upload); without, whoever had it keeps it.
+   * Returns false when it was not open.
+   */
+  closeDone(id: number, by?: Who): boolean {
+    const t = now();
+    const open = OPEN.map((s) => `'${s}'`).join(",");
+    const r = by
+      ? this.db
+          .prepare(`UPDATE requests SET status = 'done', handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ? WHERE id = ? AND status IN (${open})`)
+          .run(by.label, by.token, by.worker ?? null, t, id)
+      : this.db.prepare(`UPDATE requests SET status = 'done', updated_at = ? WHERE id = ? AND status IN (${open})`).run(t, id);
+    return Number(r.changes) > 0;
+  }
+
+  /** «En curso» requests after id `after`, by id (the periodic check walks them in turns). */
+  inProgress(after: number, limit: number): RequestRow[] {
+    return (
+      this.db.prepare(`${SELECT} WHERE status = 'in_progress' AND id > ? ORDER BY id LIMIT ?`).all(after, limit) as Record<string, unknown>[]
+    ).map(toRow);
   }
 
   /**

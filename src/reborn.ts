@@ -61,6 +61,12 @@ export class Reborn {
     return v;
   }
 
+  /** Drops what is cached of a title (something of it was just uploaded). */
+  forget(kind: "movie" | "series", id: number) {
+    if (kind === "movie") this.cache.delete(`m:${id}`);
+    else for (const k of ["a", "s"]) this.cache.delete(`${k}:${id}`);
+  }
+
   /** True when Reborn has the film. */
   movie(id: number): Promise<boolean> {
     return this.cached(`m:${id}`, async () => total(await this.get({ t: "movie", tmdbid: String(id), limit: "1" })) > 0);

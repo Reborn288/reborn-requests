@@ -7,7 +7,10 @@
 //   TMDB_LANGUAGE    default es-ES
 //   TRUST_PROXY      1 = use X-Forwarded-For (only behind your own proxy)
 //   REBORN_API_BASE  optional, e.g. https://reborn.example (its public Newznab
-//                    API at /api): titles Reborn already has cannot be asked for
+//                    API at /api): titles Reborn already has cannot be asked for,
+//                    and «En curso» requests close when Reborn has them
+//   SWEEP_MINUTES    default 15: how often «En curso» requests are checked
+//                    against Reborn (0 = never)
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,6 +40,7 @@ const server = createApp(
     adminPassword: password,
     trustProxy: env.TRUST_PROXY === "1" || env.TRUST_PROXY === "true",
     publicDir: join(dirname(fileURLToPath(import.meta.url)), "..", "public"),
+    sweepMs: Number(env.SWEEP_MINUTES ?? 15) * 60_000,
   },
   store,
   tmdb,
