@@ -511,9 +511,9 @@ describe("uploaders with their Reborn worker token", () => {
     await new Promise((ok) => rb.close(ok));
   });
   const sha = (t: string) => createHash("sha256").update(t).digest("hex");
-  const ANA = "a".repeat(64);
-  const LUIS = "b".repeat(64);
-  const NONICK = "c".repeat(64);
+  const ANA = "wkr_" + "a".repeat(43); // the coordinator's format
+  const LUIS = "wkr_" + "b".repeat(43);
+  const NONICK = "wkr_" + "c".repeat(43);
   const ask = async (body: object, from: string) => {
     const r = await req(e.base, "POST", "/api/requests", { body, from });
     assert.equal(r.status, 201, JSON.stringify(r.body));
@@ -531,7 +531,7 @@ describe("uploaders with their Reborn worker token", () => {
     assert.throws(() => e.store.replaceWorkers([{ id: "x", nick: "x", token_hash: "nothex" }]));
     assert.deepEqual((await req(e.base, "GET", "/api/me", { auth: ANA })).body, { label: "ana", uploader: true });
     assert.equal((await req(e.base, "GET", "/api/me", { auth: NONICK })).status, 401);
-    assert.equal((await req(e.base, "GET", "/api/me", { auth: "d".repeat(64) })).status, 401);
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: "wkr_" + "d".repeat(43) })).status, 401);
 
     const film = await ask({ type: "movie", tmdb_id: 335984 }, "10.5.0.1");
     const ep5 = await ask({ type: "series", tmdb_id: 1399, season: 2, episode: 5 }, "10.5.0.2");

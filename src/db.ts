@@ -316,7 +316,8 @@ export class Store {
 
   /** Id and nick of the worker whose Reborn token this is. */
   authenticateWorker(token: string): { id: string; nick: string } | null {
-    if (!/^[0-9a-f]{64}$/.test(token)) return null;
+    // the coordinator hands out `wkr_<random>`; only its hash is compared
+    if (token.length < 8 || token.length > 256 || /[\s\x00-\x1f]/.test(token)) return null;
     const r = this.db.prepare("SELECT id, nick FROM workers WHERE token_hash = ?").get(hashToken(token)) as
       | { id: string; nick: string }
       | undefined;
