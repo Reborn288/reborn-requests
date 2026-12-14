@@ -9,6 +9,8 @@
 //   REBORN_API_BASE  optional, e.g. https://reborn.example (its public Newznab
 //                    API at /api): titles Reborn already has cannot be asked for,
 //                    and «En curso» requests close when Reborn has them
+//   REBORN_API_KEY   this site's key of that API (coordinator panel, «API»
+//                    tab), or REBORN_API_KEY_FILE; required by Reborn
 //   SWEEP_MINUTES    default 15: how often «En curso» requests are checked
 //                    against Reborn (0 = never)
 import { mkdirSync, readFileSync } from "node:fs";
@@ -34,7 +36,9 @@ const tmdb = new Tmdb({
   language: env.TMDB_LANGUAGE ?? "es-ES",
   timeoutMs: 10_000,
 });
-const reborn = new Reborn({ apiBase: env.REBORN_API_BASE?.trim() || null, timeoutMs: 5000 });
+const rebornKey = (env.REBORN_API_KEY_FILE ? readFileSync(env.REBORN_API_KEY_FILE, "utf8") : (env.REBORN_API_KEY ?? "")).trim() || null;
+const reborn = new Reborn({ apiBase: env.REBORN_API_BASE?.trim() || null, apiKey: rebornKey, timeoutMs: 5000 });
+if (reborn.enabled && !rebornKey) console.warn("REBORN_API_BASE is set without REBORN_API_KEY: Reborn will refuse every check");
 const server = createApp(
   {
     adminPassword: password,

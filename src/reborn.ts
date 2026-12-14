@@ -1,12 +1,21 @@
-// What Reborn already has, read from its open, read-only Newznab API
-// (`GET {base}/api?t=movie|tvsearch&tmdbid=…`). Nothing else of Reborn is
-// used: no token, no access to the coordinator beyond that public endpoint.
+// What Reborn already has, read from its read-only Newznab API
+// (`GET {base}/api?t=movie|tvsearch&tmdbid=…`) with this site's own API key
+// (made in the coordinator's panel, «API» tab). Nothing else of Reborn is
+// used: no worker token, no access to the coordinator beyond that endpoint.
 import type { Season } from "./tmdb.ts";
 
 export interface RebornConfig {
   /** Base URL of Reborn's public API (the part before `/api`); null = no check. */
   apiBase: string | null;
+  /** This site's key of Reborn's public API (sent as `X-Api-Key`). */
+  apiKey?: string | null;
   timeoutMs: number;
+  /** Calls per minute to Reborn, all users together (default {@link CALLS_PER_MINUTE}). */
+  perMinute?: number;
+  /** Calls allowed at once (default {@link BURST}). */
+  burst?: number;
+  /** Longest wait for our own budget before giving up (default {@link MAX_WAIT_MS}). */
+  maxWaitMs?: number;
 }
 
 /** Episodes Reborn has, per season; "all" for a whole-season pack. */
@@ -14,8 +23,14 @@ export type SeriesHave = Map<number, Set<number> | "all">;
 
 const TTL_MS = 10 * 60_000;
 const CACHE_MAX = 5000;
-/** Calls per minute to Reborn, all users together (its public limit is 120 per address). */
+/**
+ * Calls per minute to Reborn, all users together. Reborn limits each key to
+ * 120 per minute by default, at most 20 at once and then 2 per second; we
+ * stay under both.
+ */
 const CALLS_PER_MINUTE = 90;
+const BURST = 15;
+const MAX_WAIT_MS = 5000;
 const PAGE = 100;
 const MAX_PAGES = 10;
 
@@ -24,7 +39,8 @@ export class RebornFailed extends Error {}
 export class Reborn {
   cfg: RebornConfig;
   private cache = new Map<string, { at: number; v: unknown }>();
-  private window = { start: 0, n: 0 };
+  /** Our call budget; negative tokens are calls already waiting. */
+  private bucket: { tokens: number; at: number } | null = null;
 
   constructor(cfg: RebornConfig) {
     this.cfg = cfg;
@@ -34,15 +50,33 @@ export class Reborn {
     return !!this.cfg.apiBase;
   }
 
-  private async get(params: Record<string, string>): Promise<string> {
+  /** Takes one call from our budget, waiting a little if needed. */
+  private async take(): Promise<void> {
+    const rate = (this.cfg.perMinute ?? CALLS_PER_MINUTE) / 60_000;
+    const burst = this.cfg.burst ?? BURST;
     const t = Date.now();
-    if (t - this.window.start >= 60_000) this.window = { start: t, n: 0 };
-    if (++this.window.n > CALLS_PER_MINUTE) throw new RebornFailed("over our own call budget");
+    const b = (this.bucket ??= { tokens: burst, at: t });
+    b.tokens = Math.min(burst, b.tokens + (t - b.at) * rate);
+    b.at = t;
+    b.tokens -= 1;
+    if (b.tokens >= 0) return;
+    const wait = -b.tokens / rate;
+    if (wait > (this.cfg.maxWaitMs ?? MAX_WAIT_MS)) {
+      b.tokens += 1;
+      throw new RebornFailed("over our own call budget");
+    }
+    await new Promise((ok) => setTimeout(ok, wait));
+  }
+
+  private async get(params: Record<string, string>): Promise<string> {
+    await this.take();
     const url = new URL(this.cfg.apiBase!.replace(/\/$/, "") + "/api");
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     let r: Response;
     try {
-      r = await fetch(url, { signal: AbortSignal.timeout(this.cfg.timeoutMs), redirect: "error", headers: { accept: "application/rss+xml, application/xml" } });
+      const headers: Record<string, string> = { accept: "application/rss+xml, application/xml" };
+      if (this.cfg.apiKey) headers["x-api-key"] = this.cfg.apiKey;
+      r = await fetch(url, { signal: AbortSignal.timeout(this.cfg.timeoutMs), redirect: "error", headers });
     } catch {
       throw new RebornFailed("network");
     }

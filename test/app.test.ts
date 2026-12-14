@@ -78,10 +78,16 @@ interface Env {
 
 /** Fake of Reborn's public Newznab API: film 78; series 1399 with a season 1 pack and S02E01-E03. */
 const rebornCalls: string[] = [];
+const REBORN_KEY = "rbk_test";
 function fakeReborn(): Server {
   return createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     rebornCalls.push(u.search);
+    if (req.headers["x-api-key"] !== REBORN_KEY) {
+      res.writeHead(200, { "content-type": "application/xml" });
+      res.end('<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>');
+      return;
+    }
     const p = (k: string) => u.searchParams.get(k);
     let items: { season?: number; episode?: number }[] = [];
     if (p("t") === "movie" && p("tmdbid") === "78") items = [{}];
@@ -100,11 +106,11 @@ function fakeReborn(): Server {
   });
 }
 
-async function start(withKey: boolean, tmdbBase: string, trustProxy = false, rebornBase: string | null = null): Promise<Env> {
+async function start(withKey: boolean, tmdbBase: string, trustProxy = false, rebornBase: string | null = null, rebornKey: string | null = REBORN_KEY): Promise<Env> {
   const dir = mkdtempSync(join(tmpdir(), "reborn-requests-"));
   const store = new Store(join(dir, "t.db"));
   const tmdb = new Tmdb({ apiKey: withKey ? KEY : null, apiBase: `${tmdbBase}/3`, language: "es-ES", timeoutMs: 2000 });
-  const reborn = new Reborn({ apiBase: rebornBase, timeoutMs: 2000 });
+  const reborn = new Reborn({ apiBase: rebornBase, apiKey: rebornKey, timeoutMs: 2000 });
   const server = createApp({ adminPassword: PW, trustProxy, publicDir: join(import.meta.dirname, "..", "public") }, store, tmdb, reborn);
   return { base: await listen(server), server, store, dir };
 }
@@ -331,9 +337,11 @@ describe("seasons and episodes", () => {
 describe("titles already in Reborn", () => {
   let e: Env;
   let rb: Server;
+  let rbBase: string;
   before(async () => {
     rb = fakeReborn();
-    e = await start(true, fakeBase, true, await listen(rb));
+    rbBase = await listen(rb);
+    e = await start(true, fakeBase, true, rbBase);
   });
   after(async () => {
     await stop(e);
@@ -366,6 +374,30 @@ describe("titles already in Reborn", () => {
     assert.equal((await ask({ type: "series", tmdb_id: 1399 }, "10.3.0.2")).status, 201);
     // answers are cached: one full series read
     assert.equal(rebornCalls.filter((c) => c.includes("t=tvsearch") && c.includes("limit=100")).length, 1);
+  });
+
+  test("with a wrong key Reborn refuses, and asking still works", async () => {
+    const bad = await start(true, fakeBase, false, rbBase, "rbk_wrong");
+    try {
+      assert.deepEqual((await req(bad.base, "GET", "/api/reborn?type=movie&ids=78")).body, { have: {} });
+      assert.equal((await req(bad.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78 } })).status, 201);
+    } finally {
+      await stop(bad);
+    }
+  });
+
+  test("calls are paced: a short burst, then a wait, then giving up", async () => {
+    const r = new Reborn({ apiBase: rbBase, apiKey: REBORN_KEY, timeoutMs: 2000, perMinute: 600, burst: 2, maxWaitMs: 150 });
+    const t0 = Date.now();
+    assert.equal(await r.movie(78), true);
+    assert.equal(await r.movie(1), false);
+    assert.ok(Date.now() - t0 < 100, "the burst does not wait");
+    // the third call waits for a token (100 ms at 10 per second)
+    assert.equal(await r.movie(2), false);
+    assert.ok(Date.now() - t0 >= 90, "the third call waited");
+    // a long queue gives up instead of waiting past maxWaitMs
+    const results = await Promise.allSettled([3, 4, 5, 6].map((id) => r.movie(id)));
+    assert.ok(results.some((x) => x.status === "rejected"));
   });
 
   test("when Reborn cannot be reached, asking still works", async () => {

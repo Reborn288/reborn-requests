@@ -50,7 +50,8 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 | `TRUST_PROXY` | desactivado | `1` para usar `X-Forwarded-For` (solo detrás de tu propio proxy) |
 | `TMDB_API_KEY` | vacía | activa la búsqueda por título y los títulos/portadas; sin ella se pide pegando el enlace de TMDB |
 | `TMDB_LANGUAGE` | `es-ES` | idioma de los títulos |
-| `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://coordinator.reborn.dns.army`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab pública (`/api`), sin token; si no responde, se puede pedir igual |
+| `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://coordinator.reborn.dns.army`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab (`/api`); si no responde, se puede pedir igual |
+| `REBORN_API_KEY` / `REBORN_API_KEY_FILE` | vacía | clave de esta web para la API de Reborn (se crea en el panel del coordinador, pestaña «API»; basta con «Buscar»). Sin ella Reborn rechaza todas las consultas. Se envía en la cabecera `X-Api-Key`. Las llamadas se reparten: 90 por minuto en total, 15 a la vez como mucho |
 | `SWEEP_MINUTES` | `15` | cada cuánto se cierran las «En curso» que Reborn ya tiene (`0` = nunca) |
 
 ## Límites y seguridad
