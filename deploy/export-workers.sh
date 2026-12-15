@@ -15,7 +15,7 @@ tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
 chown "root:$REQ_USER" "$tmp"
 chmod 640 "$tmp"
-runuser -u "$COORD_USER" -- sqlite3 -readonly -json "$COORD_DB" \
+runuser -u "$COORD_USER" -- sqlite3 -readonly -json -cmd ".timeout 5000" "$COORD_DB" \
   "SELECT id, nick, token_hash FROM workers WHERE revoked = 0 AND nick IS NOT NULL AND nick <> ''" >"$tmp"
 # no rows: sqlite3 prints nothing
 [ -s "$tmp" ] || echo '[]' >"$tmp"

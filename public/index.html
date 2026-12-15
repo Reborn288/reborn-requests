@@ -81,9 +81,13 @@
           </div>
           <div class="seg" role="group" aria-label="Lista">
             <button type="button" data-list="open" aria-pressed="true">Abiertas</button>
+            <button type="button" data-list="in_progress" aria-pressed="false">En curso</button>
             <button type="button" data-list="done" aria-pressed="false">Hechas</button>
             <button type="button" data-list="rejected" aria-pressed="false" class="hidden" id="tab-rejected">Rechazadas</button>
           </div>
+        </div>
+        <div class="row mt">
+          <input id="list-q" class="grow" maxlength="100" type="search" placeholder="Filtrar peticiones por título..." aria-label="Filtrar peticiones por título" />
         </div>
         <div id="list-msg"></div>
         <div id="list" class="grid"></div>
@@ -91,9 +95,9 @@
       </div>
 
       <details id="collab" class="card">
-        <summary class="muted small">¿Eres colaborador? Entra con tu token para aceptar peticiones</summary>
+        <summary class="muted small">¿Eres colaborador o subidor? Entra con tu token para gestionar peticiones</summary>
         <form id="login-form" class="row mt">
-          <input id="token" class="grow" type="password" autocomplete="off" placeholder="rq_…" aria-label="Token de colaborador" required />
+          <input id="token" class="grow" type="password" autocomplete="off" placeholder="rq_… o wkr_…" aria-label="Token de colaborador o subidor" required />
           <button type="submit">Entrar</button>
         </form>
         <div id="login-msg"></div>

@@ -2,8 +2,8 @@
 
 Web de peticiones de películas y series para los colaboradores de reborn.
 Va aparte del coordinador y no comparte código con él. Lo que toma de Reborn:
-si se configura `REBORN_API_BASE`, su API Newznab pública (la misma que usa
-cualquier cliente, sin token) para marcar lo que ya tiene y no dejar pedirlo;
+si se configura `REBORN_API_BASE`, su API Newznab pública (con clave de API
+propia) para marcar lo que ya tiene y no dejar pedirlo;
 y una copia de los workers (id, nick y hash del token) para que los
 subidores entren con su token de Reborn desde la app. Se despliega aparte (pensada para
 `https://peticiones.reborn.dns.army`; también responde en el antiguo
@@ -56,7 +56,7 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 
 ## Límites y seguridad
 
-- Cada dirección puede hacer 10 peticiones o votos al día y 20 búsquedas por
+- Cada dirección puede hacer 10 peticiones o votos al día y 60 búsquedas por
   minuto (con caché de 10 min). Solo cuenta un voto por dirección, título y
   día. Hay un máximo de 2000 peticiones pendientes. Estos contadores viven
   solo en memoria: **no se guarda ninguna IP**.

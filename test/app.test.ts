@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { type App, ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { type App, ASKS_PER_DAY, createApp, Limiter, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
 import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
@@ -91,7 +91,17 @@ function fakeReborn(): Server {
     const p = (k: string) => u.searchParams.get(k);
     let items: { season?: number; episode?: number }[] = [];
     if (p("t") === "movie" && p("tmdbid") === "78") items = [{}];
-    if (p("t") === "tvsearch" && p("tmdbid") === "1399") items = [{ season: 1 }, { season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 2, episode: 3 }];
+    if (p("t") === "tvsearch" && p("tmdbid") === "1399") {
+      items = [{ season: 1 }, { season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 2, episode: 3 }];
+      if (p("season") !== null) items = items.filter((i) => i.season === Number(p("season")));
+    }
+    if (p("t") === "tvsearch" && p("tmdbid") === "9999") {
+      // Long multi-quality series (>2500 NZBs): season 1 sits past page 25 (offset 2550..2599).
+      items = Array.from({ length: 2600 }, (_, i) =>
+        i < 2550 ? { season: 20, episode: (i % 25) + 1 } : { season: 1, episode: (i - 2550) + 1 },
+      );
+      if (p("season") !== null) items = items.filter((i) => i.season === Number(p("season")));
+    }
     const offset = Number(p("offset") ?? 0);
     const page = items.slice(offset, offset + Number(p("limit") ?? 100));
     const attr = (n: string, v: string) => `<newznab:attr name="${n}" value="${v}"/>`;
@@ -409,6 +419,66 @@ describe("titles already in Reborn", () => {
       await stop(down);
     }
   });
+
+  test("singleflight deduplicates concurrent checks, targeted seasons work, and >1000-NZB series are not truncated", async () => {
+    const r = new Reborn({ apiBase: rbBase, apiKey: REBORN_KEY, timeoutMs: 2000, perMinute: 6000, burst: 50 });
+    const before = rebornCalls.length;
+    const same = await Promise.all([r.movie(78), r.movie(78), r.movie(78)]);
+    assert.deepEqual(same, [true, true, true]);
+    assert.equal(rebornCalls.length - before, 1, "concurrent identical checks share one call");
+
+    // Targeted season query sends `season=` instead of downloading the entire series
+    const beforeSeason = rebornCalls.length;
+    const s2 = await r.season(1399, 2);
+    assert.ok(s2 instanceof Set && s2.has(1) && s2.has(3) && !s2.has(4));
+    assert.equal(rebornCalls.length - beforeSeason, 1);
+    assert.ok(rebornCalls.at(-1)!.includes("season=2"), "season filter sent to Reborn");
+    r.forget("series", 1399);
+    await r.season(1399, 2);
+    assert.equal(rebornCalls.length - beforeSeason, 2, "forget() clears per-season cache too");
+
+    // Long multi-quality series (26 pages / 2600 NZBs): completes past page 25 even when
+    // single lookups hit maxWaitMs under a concurrent burst.
+    const paced = new Reborn({
+      apiBase: rbBase,
+      apiKey: REBORN_KEY,
+      timeoutMs: 2000,
+      perMinute: 3000,
+      burst: 2,
+      maxWaitMs: 60,
+      seriesMaxWaitMs: 1000,
+    });
+    const [longRes, ...burstRes] = await Promise.allSettled([
+      paced.series(9999),
+      ...Array.from({ length: 12 }, (_, i) => paced.movie(500 + i)),
+    ]);
+    assert.equal(longRes.status, "fulfilled", "26-page series survives concurrent burst");
+    assert.ok(burstRes.some((x) => x.status === "rejected"), "single calls still fail fast on overflow");
+    const s1 = longRes.value.get(1);
+    assert.ok(s1 instanceof Set && s1.has(1) && s1.has(50), "26-page series past page 25 is not truncated");
+  });
+
+  test("voting an already-open request that Reborn now has closes it automatically", async () => {
+    const id = e.store.submit(
+      { kind: "movie", tmdbId: 78, season: null, episode: null },
+      null,
+      { title: "Blade Runner", year: 1982, poster_path: null },
+      true,
+    ).request.id;
+    assert.equal(e.store.getRequest(id)!.status, "pending");
+    const r = await ask({ type: "movie", tmdb_id: 78 }, "10.3.0.99");
+    assert.equal(r.status, 409);
+    assert.equal(r.body.code, "in_reborn");
+    assert.equal(e.store.getRequest(id)!.status, "done");
+  });
+});
+
+test("Limiter stays bounded and does not insert entries on blocked() checks", () => {
+  const lim = new Limiter(60_000, 3, 10);
+  for (let i = 0; i < 50; i++) assert.equal(lim.blocked(`read-${i}`), false);
+  assert.equal(lim.map.size, 0, "blocked() never allocates map entries");
+  for (let i = 0; i < 30; i++) assert.equal(lim.hit(`write-${i}`), true);
+  assert.equal(lim.map.size, 10, "map size stays strictly bounded at maxKeys");
 });
 
 describe("limits per address", () => {

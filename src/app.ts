@@ -28,7 +28,7 @@ import {
   TakenError,
   type Who,
 } from "./db.ts";
-import { episodeHave, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
+import { Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
 import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
@@ -65,23 +65,37 @@ const TMDB_SLOTS = 2;
 const AUTH_FAILURES = 10;
 const AUTH_WINDOW_MS = 15 * 60_000;
 
-/** Fixed-window counter per key, in memory. */
-class Limiter {
+const LIMITER_MAX_KEYS = 50_000;
+
+/** Fixed-window counter per key, in memory (strictly bounded, O(1) amortized). */
+export class Limiter {
   windowMs: number;
   max: number;
+  maxKeys: number;
   map = new Map<string, { start: number; n: number }>();
-  constructor(windowMs: number, max: number) {
+  constructor(windowMs: number, max: number, maxKeys = LIMITER_MAX_KEYS) {
     this.windowMs = windowMs;
     this.max = max;
+    this.maxKeys = maxKeys;
   }
   private entry(key: string) {
     const t = Date.now();
-    if (this.map.size > 50_000) for (const [k, e] of this.map) if (t - e.start >= this.windowMs) this.map.delete(k);
     let e = this.map.get(key);
-    if (!e || t - e.start >= this.windowMs) {
-      e = { start: t, n: 0 };
-      this.map.set(key, e);
+    if (e && t - e.start < this.windowMs) return e;
+    if (e) this.map.delete(key);
+    if (this.map.size >= this.maxKeys) {
+      // Insertion order matches `start` order because expired keys are deleted before re-insert.
+      for (const [k, v] of this.map) {
+        if (t - v.start >= this.windowMs) this.map.delete(k);
+        else break;
+      }
+      if (this.map.size >= this.maxKeys) {
+        const oldest = this.map.keys().next().value;
+        if (oldest !== undefined) this.map.delete(oldest);
+      }
     }
+    e = { start: t, n: 0 };
+    this.map.set(key, e);
     return e;
   }
   hit(key: string): boolean {
@@ -90,7 +104,13 @@ class Limiter {
     return e.n <= this.max;
   }
   blocked(key: string): boolean {
-    return this.entry(key).n >= this.max;
+    const e = this.map.get(key);
+    if (!e) return false;
+    if (Date.now() - e.start >= this.windowMs) {
+      this.map.delete(key);
+      return false;
+    }
+    return e.n >= this.max;
   }
 }
 
@@ -200,7 +220,9 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     return true;
   };
   const cache = new Map<string, { at: number; hits: Awaited<ReturnType<Tmdb["search"]>> }>();
+  const searchInflight = new Map<string, Promise<Awaited<ReturnType<Tmdb["search"]>>>>();
   const seasonsCache = new Map<number, { at: number; seasons: Season[] }>();
+  const seasonsInflight = new Map<number, Promise<Season[]>>();
   let tmdbBusy = 0;
   /** Runs one TMDB call, at most TMDB_SLOTS at once (the page cannot pile them up). */
   const tmdbCall = async <T>(f: () => Promise<T>): Promise<T> => {
@@ -255,15 +277,23 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     }
   };
 
-  /** A series' seasons from TMDB, cached for an hour. */
+  /** A series' seasons from TMDB, cached for an hour (deduplicated while in flight). */
   const seasonsOf = async (id: number): Promise<Season[]> => {
-    let c = seasonsCache.get(id);
-    if (!c || Date.now() - c.at > SEASONS_TTL_MS) {
-      c = { at: Date.now(), seasons: await tmdbCall(() => tmdb.seasons(id)) };
-      if (seasonsCache.size >= SEARCH_CACHE_MAX) seasonsCache.clear();
-      seasonsCache.set(id, c);
-    }
-    return c.seasons;
+    const c = seasonsCache.get(id);
+    if (c && Date.now() - c.at <= SEASONS_TTL_MS) return c.seasons;
+    const pending = seasonsInflight.get(id);
+    if (pending) return pending;
+    const p = tmdbCall(() => tmdb.seasons(id))
+      .then((seasons) => {
+        if (seasonsCache.size >= SEARCH_CACHE_MAX) seasonsCache.clear();
+        seasonsCache.set(id, { at: Date.now(), seasons });
+        return seasons;
+      })
+      .finally(() => {
+        seasonsInflight.delete(id);
+      });
+    seasonsInflight.set(id, p);
+    return p;
   };
 
   /**
@@ -276,10 +306,14 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     if (!reborn.enabled) return false;
     try {
       if (t.kind === "movie") return await reborn.movie(t.tmdbId);
+      if (t.season !== null) {
+        const got = await reborn.season(t.tmdbId, t.season);
+        if (t.episode !== null) return got === "all" || got.has(t.episode);
+        const seasons = tmdb.enabled ? await seasonsOf(t.tmdbId).catch(() => [] as Season[]) : [];
+        return seasonComplete(new Map([[t.season, got]]), t.season, seasons.find((s) => s.season === t.season)?.episodes);
+      }
       const have = await reborn.series(t.tmdbId);
-      if (t.season !== null && t.episode !== null) return episodeHave(have, t.season, t.episode);
       const seasons = tmdb.enabled ? await seasonsOf(t.tmdbId).catch(() => [] as Season[]) : [];
-      if (t.season !== null) return seasonComplete(have, t.season, seasons.find((s) => s.season === t.season)?.episodes);
       return seriesComplete(have, seasons);
     } catch (e) {
       console.warn("Reborn check failed:", (e as Error).message);
@@ -386,15 +420,29 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       if ([...q].length < 2 || [...q].length > 100) throw new HttpError(400, "invalid", "the search must have 2 to 100 characters");
       if (!tmdb.enabled) throw new HttpError(503, "no_search", "title search is not available");
       const key = `${kind}:${q.toLowerCase()}`;
-      let c = cache.get(key);
-      if (!c || Date.now() - c.at > SEARCH_TTL_MS) {
-        c = { at: Date.now(), hits: await tmdbCall(() => tmdb.search(kind, q)) };
-        if (cache.size >= SEARCH_CACHE_MAX) cache.clear();
-        cache.set(key, c);
+      let hits: Awaited<ReturnType<Tmdb["search"]>>;
+      const c = cache.get(key);
+      if (c && Date.now() - c.at <= SEARCH_TTL_MS) {
+        hits = c.hits;
+      } else {
+        let p = searchInflight.get(key);
+        if (!p) {
+          p = tmdbCall(() => tmdb.search(kind, q))
+            .then((res) => {
+              if (cache.size >= SEARCH_CACHE_MAX) cache.clear();
+              cache.set(key, { at: Date.now(), hits: res });
+              return res;
+            })
+            .finally(() => {
+              searchInflight.delete(key);
+            });
+          searchInflight.set(key, p);
+        }
+        hits = await p;
       }
-      const marks = store.marks(kind, c.hits.map((h) => h.tmdb_id));
+      const marks = store.marks(kind, hits.map((h) => h.tmdb_id));
       return send(res, 200, {
-        results: c.hits.map((h) => ({
+        results: hits.map((h) => ({
           tmdb_id: h.tmdb_id,
           title: h.title,
           original_title: h.original_title,
@@ -466,11 +514,15 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const target: Target = { kind, tmdbId, season: num(b.season), episode: num(b.episode) };
       checkTarget(target);
       // known titles need no TMDB lookup
+      const exact = store.findRequest(target);
       const known =
-        store.findRequest(target) ??
+        exact ??
         store.findRequest({ ...target, episode: null }) ??
         store.findRequest({ ...target, season: null, episode: null });
-      if (await inReborn(target)) throw new HttpError(409, "in_reborn", "Reborn already has it");
+      if (await inReborn(target)) {
+        if (exact && OPEN.includes(exact.status)) store.closeDone(exact.id);
+        throw new HttpError(409, "in_reborn", "Reborn already has it");
+      }
       const info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, tmdbId);
       const vote = firstVote(ip, `${kind}:${tmdbId}:${target.season ?? -1}:${target.episode ?? -1}`);
       const r = store.submit(target, typeof b.nick === "string" ? b.nick : null, info, vote);

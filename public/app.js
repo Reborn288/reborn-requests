@@ -13,6 +13,9 @@ let kind = "movie";
 let listKind = "open";
 /** "" (all), "movie" or "series". */
 let listType = "";
+let listQuery = "";
+let listSeq = 0;
+let listTimer = 0;
 /** Requests shown so far in the list (it grows with «Mostrar más»). */
 let shown = 0;
 /** The title being asked for: { kind, tmdb_id, title, year, poster, status, seasons }. */
@@ -27,6 +30,9 @@ const ERRORS = {
   busy: "Hay mucha gente buscando; inténtalo en unos segundos.",
   in_reborn: "Ya está disponible en Reborn, no hace falta pedirlo.",
   no_search: "La búsqueda por título no está disponible.",
+  taken: "Ya la tiene otra persona en curso.",
+  forbidden: "No tienes permiso para esa acción.",
+  too_large: "Petición demasiado grande.",
 };
 const errText = (e) => (e instanceof ApiError ? (ERRORS[e.code] ?? e.message) : "No se pudo completar. Inténtalo más tarde.");
 
@@ -34,12 +40,13 @@ const errText = (e) => (e instanceof ApiError ? (ERRORS[e.code] ?? e.message) : 
 
 function setCollaborator(m) {
   me = m;
-  $("who").textContent = m ? `Colaborador: ${m.label}` : "";
+  $("who").textContent = m ? `${m.uploader ? "Subidor" : "Colaborador"}: ${m.label}` : "";
   $("who").classList.toggle("hidden", !m);
   $("logout").classList.toggle("hidden", !m);
   $("collab").classList.toggle("hidden", !!m);
-  $("tab-rejected").classList.toggle("hidden", !m);
-  if (!m && listKind === "rejected") selectList("open");
+  const canReject = !!m && !m.uploader;
+  $("tab-rejected").classList.toggle("hidden", !canReject);
+  if (!canReject && listKind === "rejected") selectList("open");
 }
 
 function logout() {
@@ -93,6 +100,7 @@ async function ask(k, id, season, episode, button) {
     return r;
   } catch (e) {
     notice($("msg"), errText(e), false);
+    if (e instanceof ApiError && e.code === "in_reborn") loadList();
     return null;
   } finally {
     if (button) button.disabled = false;
@@ -201,7 +209,6 @@ async function choose(h) {
   picked = { kind, ...h, seasons: null, src: h };
   $("pick-poster").replaceChildren(poster(h.poster, false, h.title));
   $("pick-title").replaceChildren(el("span", {}, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null));
-  picked.src = h;
   showPickStatus();
   $("pick-series").classList.toggle("hidden", kind !== "series");
   $("pick").classList.remove("hidden");
@@ -277,6 +284,7 @@ const DECISIONS = [
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
+const UPLOADER_ALLOWED = new Set(["in_progress", "approved", "done"]);
 
 async function decide(x, status) {
   let note;
@@ -302,14 +310,24 @@ function item(x) {
   const by = [
     x.nick ? `pedida por ${x.nick}` : null,
     x.source ? `falta respecto a ${x.source}` : null,
-    x.handled_by && x.status !== "pending" ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}` : null,
+    x.handled_by && x.status !== "pending"
+      ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
+      : x.status === "done"
+        ? "hecha (ya en Reborn)"
+        : null,
   ].filter(Boolean);
-  const actions = me
+  const takenByOther = x.status === "in_progress" && x.mine === false;
+  const allowed =
+    me && !takenByOther
+      ? DECISIONS.filter(([s]) => s !== x.status && (!me.uploader || UPLOADER_ALLOWED.has(s)))
+      : [];
+  const actions = allowed.length
     ? el(
         "div",
         { class: "decide" },
-        ...DECISIONS.filter(([s]) => s !== x.status).map(([s, label, cls]) => {
-          const b = el("button", { type: "button", class: cls }, label);
+        ...allowed.map(([s, label, cls]) => {
+          const text = me.uploader && s === "approved" && x.status === "in_progress" ? "Soltar" : label;
+          const b = el("button", { type: "button", class: cls }, text);
           b.addEventListener("click", () => decide(x, s));
           return b;
         }),
@@ -329,16 +347,30 @@ function item(x) {
 
 /** Loads the list from the start, or the next page when `more`. */
 async function loadList(more = false) {
+  const mine = ++listSeq;
   const offset = more ? shown : 0;
+  const params = new URLSearchParams({ status: listKind, offset: String(offset) });
+  if (listType) params.set("type", listType);
+  if (listQuery) params.set("q", listQuery);
   try {
-    const r = await call("GET", `/api/requests?status=${listKind}${listType ? `&type=${listType}` : ""}&offset=${offset}`);
-    const empty = { open: "Todavía no hay peticiones.", done: "Todavía no hay nada hecho.", rejected: "No hay peticiones rechazadas." }[listKind];
+    const r = await call("GET", `/api/requests?${params}`, { auth: token || undefined });
+    if (mine !== listSeq) return;
+    const empty = listQuery
+      ? "No hay peticiones que coincidan."
+      : {
+          open: "Todavía no hay peticiones.",
+          in_progress: "No hay peticiones en curso.",
+          done: "Todavía no hay nada hecho.",
+          rejected: "No hay peticiones rechazadas.",
+        }[listKind];
     shown = offset + r.items.length;
     if (more) $("list").append(...r.items.map(item));
     else $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(item)));
     $("list-count").textContent = r.total ? `${r.total}` : "";
     $("list-more").classList.toggle("hidden", shown >= r.total);
   } catch (e) {
+    if (mine !== listSeq) return;
+    if (e instanceof ApiError && e.status === 401 && token) return logout();
     if (!more) $("list").replaceChildren(el("p", { class: "muted" }, errText(e)));
     else notice($("list-msg"), errText(e), false);
   }
@@ -396,6 +428,15 @@ for (const b of document.querySelectorAll("[data-list-type]")) {
   });
 }
 $("list-more").addEventListener("click", () => loadList(true));
+$("list-q").addEventListener("input", () => {
+  clearTimeout(listTimer);
+  listTimer = setTimeout(() => {
+    const next = $("list-q").value.trim();
+    if (next === listQuery) return;
+    listQuery = next;
+    loadList();
+  }, 250);
+});
 
 $("q").addEventListener("input", () => {
   clearTimeout(typingTimer);

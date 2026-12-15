@@ -16,6 +16,8 @@ export interface RebornConfig {
   burst?: number;
   /** Longest wait for our own budget before giving up (default {@link MAX_WAIT_MS}). */
   maxWaitMs?: number;
+  /** Longest wait for multi-page series/season scans (default {@link SERIES_MAX_WAIT_MS}). */
+  seriesMaxWaitMs?: number;
 }
 
 /** Episodes Reborn has, per season; "all" for a whole-season pack. */
@@ -31,14 +33,18 @@ const CACHE_MAX = 5000;
 const CALLS_PER_MINUTE = 90;
 const BURST = 15;
 const MAX_WAIT_MS = 5000;
+/** Multi-page series/season scans tolerate a longer queue wait so concurrent traffic does not abort them mid-scan. */
+const SERIES_MAX_WAIT_MS = 15_000;
 const PAGE = 100;
-const MAX_PAGES = 10;
+const MAX_PAGES = 30;
+const MAX_SEASON_PAGES = 10;
 
 export class RebornFailed extends Error {}
 
 export class Reborn {
   cfg: RebornConfig;
   private cache = new Map<string, { at: number; v: unknown }>();
+  private inflight = new Map<string, Promise<unknown>>();
   /** Our call budget; negative tokens are calls already waiting. */
   private bucket: { tokens: number; at: number } | null = null;
 
@@ -51,7 +57,7 @@ export class Reborn {
   }
 
   /** Takes one call from our budget, waiting a little if needed. */
-  private async take(): Promise<void> {
+  private async take(maxWaitMs = this.cfg.maxWaitMs ?? MAX_WAIT_MS): Promise<void> {
     const rate = (this.cfg.perMinute ?? CALLS_PER_MINUTE) / 60_000;
     const burst = this.cfg.burst ?? BURST;
     const t = Date.now();
@@ -61,15 +67,15 @@ export class Reborn {
     b.tokens -= 1;
     if (b.tokens >= 0) return;
     const wait = -b.tokens / rate;
-    if (wait > (this.cfg.maxWaitMs ?? MAX_WAIT_MS)) {
+    if (wait > maxWaitMs) {
       b.tokens += 1;
       throw new RebornFailed("over our own call budget");
     }
     await new Promise((ok) => setTimeout(ok, wait));
   }
 
-  private async get(params: Record<string, string>): Promise<string> {
-    await this.take();
+  private async get(params: Record<string, string>, maxWaitMs?: number): Promise<string> {
+    await this.take(maxWaitMs);
     const url = new URL(this.cfg.apiBase!.replace(/\/$/, "") + "/api");
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     let r: Response;
@@ -89,16 +95,30 @@ export class Reborn {
   private async cached<T>(key: string, f: () => Promise<T>): Promise<T> {
     const c = this.cache.get(key);
     if (c && Date.now() - c.at < TTL_MS) return c.v as T;
-    const v = await f();
-    if (this.cache.size >= CACHE_MAX) this.cache.clear();
-    this.cache.set(key, { at: Date.now(), v });
-    return v;
+    const pending = this.inflight.get(key);
+    if (pending) return pending as Promise<T>;
+    const p = f()
+      .then((v) => {
+        if (this.cache.size >= CACHE_MAX) this.cache.clear();
+        this.cache.set(key, { at: Date.now(), v });
+        return v;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+    this.inflight.set(key, p);
+    return p;
   }
 
   /** Drops what is cached of a title (something of it was just uploaded). */
   forget(kind: "movie" | "series", id: number) {
     if (kind === "movie") this.cache.delete(`m:${id}`);
-    else for (const k of ["a", "s"]) this.cache.delete(`${k}:${id}`);
+    else {
+      this.cache.delete(`a:${id}`);
+      this.cache.delete(`s:${id}`);
+      const prefix = `ss:${id}:`;
+      for (const k of this.cache.keys()) if (k.startsWith(prefix)) this.cache.delete(k);
+    }
   }
 
   /** True when Reborn has the film. */
@@ -111,27 +131,64 @@ export class Reborn {
     return this.cached(`a:${id}`, async () => total(await this.get({ t: "tvsearch", tmdbid: String(id), limit: "1" })) > 0);
   }
 
+  /** Episodes Reborn has of one season ("all" for a whole-season pack). */
+  season(id: number, season: number): Promise<Set<number> | "all"> {
+    const full = this.cache.get(`s:${id}`);
+    if (full && Date.now() - full.at < TTL_MS) {
+      return Promise.resolve((full.v as SeriesHave).get(season) ?? new Set<number>());
+    }
+    return this.cached(`ss:${id}:${season}`, async () => {
+      const have: SeriesHave = new Map();
+      const maxWait = this.cfg.seriesMaxWaitMs ?? Math.max(this.cfg.maxWaitMs ?? 0, SERIES_MAX_WAIT_MS);
+      for (let page = 0; page < MAX_SEASON_PAGES; page++) {
+        const xml = await this.get(
+          {
+            t: "tvsearch",
+            tmdbid: String(id),
+            season: String(season),
+            limit: String(PAGE),
+            offset: String(page * PAGE),
+          },
+          maxWait,
+        );
+        const count = parseSeriesItems(xml, have, season);
+        if ((page + 1) * PAGE >= total(xml) || count === 0) break;
+      }
+      return have.get(season) ?? new Set<number>();
+    });
+  }
+
   /** Every season and episode Reborn has of a series. */
   series(id: number): Promise<SeriesHave> {
     return this.cached(`s:${id}`, async () => {
       const have: SeriesHave = new Map();
+      const maxWait = this.cfg.seriesMaxWaitMs ?? Math.max(this.cfg.maxWaitMs ?? 0, SERIES_MAX_WAIT_MS);
       for (let page = 0; page < MAX_PAGES; page++) {
-        const xml = await this.get({ t: "tvsearch", tmdbid: String(id), limit: String(PAGE), offset: String(page * PAGE) });
-        const items = xml.split("<item>").slice(1);
-        for (const it of items) {
-          const s = it.match(/name="season" value="S(\d+)"/);
-          if (!s) continue;
-          const season = Number(s[1]);
-          const e = it.match(/name="episode" value="E(\d+)"/);
-          const cur = have.get(season);
-          if (!e) have.set(season, "all");
-          else if (cur !== "all") have.set(season, (cur ?? new Set()).add(Number(e[1])));
-        }
-        if ((page + 1) * PAGE >= total(xml) || items.length === 0) break;
+        const xml = await this.get(
+          { t: "tvsearch", tmdbid: String(id), limit: String(PAGE), offset: String(page * PAGE) },
+          maxWait,
+        );
+        const count = parseSeriesItems(xml, have);
+        if ((page + 1) * PAGE >= total(xml) || count === 0) break;
       }
       return have;
     });
   }
+}
+
+function parseSeriesItems(xml: string, have: SeriesHave, onlySeason?: number): number {
+  const items = xml.split("<item>").slice(1);
+  for (const it of items) {
+    const s = it.match(/name="season" value="S(\d+)"/);
+    if (!s) continue;
+    const season = Number(s[1]);
+    if (onlySeason !== undefined && season !== onlySeason) continue;
+    const e = it.match(/name="episode" value="E(\d+)"/);
+    const cur = have.get(season);
+    if (!e) have.set(season, "all");
+    else if (cur !== "all") have.set(season, (cur ?? new Set()).add(Number(e[1])));
+  }
+  return items.length;
 }
 
 function total(xml: string): number {
