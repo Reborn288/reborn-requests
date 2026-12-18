@@ -6,7 +6,17 @@
 # up owned by root.
 set -eu
 COORD_USER=${COORD_USER:-reborn}
-COORD_DB=${COORD_DB:-/hdd/reborn/coordinator.db}
+COORD_DIR=${COORD_DIR:-/hdd/reborn}
+# Since the coordinator splits its database (queue.db / catalog.db /
+# history.db), workers live in queue.db; coordinator.db is then a frozen
+# copy of the old single file and must not be read.
+if [ -z "${COORD_DB:-}" ]; then
+  if [ -f "$COORD_DIR/queue.db" ]; then
+    COORD_DB="$COORD_DIR/queue.db"
+  else
+    COORD_DB="$COORD_DIR/coordinator.db"
+  fi
+fi
 REQ_USER=${REQ_USER:-reborn-requests}
 REQ_DB=${REQ_DB:-/var/lib/reborn-requests/requests.db}
 APP_DIR=${APP_DIR:-/opt/reborn-requests}
