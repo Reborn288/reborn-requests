@@ -716,6 +716,35 @@ describe("titles with their seasons and episodes", () => {
     assert.deepEqual(after.map((x) => x.handled_by).sort(), ["Ana", "Ana", "Luis", "Luis"]);
     assert.equal(after.filter((x) => x.mine).length, 2);
   });
+
+  test("a few episodes of a series asked for whole can be taken; the whole stays open", async () => {
+    const admin = await adminSession(e.base);
+    const eva = await newToken(e.base, admin, "Eva");
+    e.store.importMissing("Moria", [{ target: { kind: "series", tmdbId: 1500, season: null, episode: null }, info: { title: "Entera", year: 2010, poster_path: "/e.jpg" }, note: null }]);
+    const whole = e.store.findRequest({ kind: "series", tmdbId: 1500, season: null, episode: null })!;
+    const set = (body: object) => req(e.base, "POST", "/api/requests/status", { auth: eva.token, body });
+    const r = await set({ ids: [], status: "in_progress", tmdb_id: 1500, episodes: [{ season: 1, episode: 2 }, { season: 2, episode: 7 }] });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.changed.length, 2);
+    const e12 = e.store.findRequest({ kind: "series", tmdbId: 1500, season: 1, episode: 2 })!;
+    assert.equal(e12.status, "in_progress");
+    assert.equal(e12.handled_by, "Eva");
+    assert.equal(e12.title, "Entera", "the episode takes the title of the whole request");
+    assert.equal(e12.source, "Moria");
+    assert.equal(e12.votes, 0);
+    assert.equal(e.store.getRequest(whole.id)!.status, "pending", "the whole series stays open");
+    // again: the same requests, not new ones
+    assert.deepEqual((await set({ ids: [], status: "done", tmdb_id: 1500, episodes: [{ season: 1, episode: 2 }] })).body.changed, [e12.id]);
+    // nothing covers a series nobody asked for, and bad episodes are refused
+    assert.equal((await set({ ids: [], status: "in_progress", tmdb_id: 1501, episodes: [{ season: 1, episode: 1 }] })).status, 400);
+    assert.equal((await set({ ids: [], status: "in_progress", tmdb_id: 1500, episodes: [{ season: 1, episode: 0 }] })).status, 400);
+    assert.equal((await set({ ids: [], status: "in_progress", tmdb_id: 1500, episodes: "1x1" })).status, 400);
+    // a whole season covers its own episodes only
+    e.store.importMissing("Moria", [{ target: { kind: "series", tmdbId: 1502, season: 3, episode: null }, info: { title: "Temporada", year: 2010, poster_path: null }, note: null }]);
+    const s = await set({ ids: [], status: "in_progress", tmdb_id: 1502, episodes: [{ season: 3, episode: 1 }, { season: 4, episode: 1 }] });
+    assert.equal(s.body.changed.length, 1);
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1502, season: 4, episode: 1 }), null);
+  });
 });
 
 describe("uploaders with their Reborn worker token", () => {

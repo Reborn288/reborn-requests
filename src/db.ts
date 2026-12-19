@@ -602,6 +602,49 @@ export class Store {
     return { changed, skipped };
   }
 
+  /**
+   * Requests for single episodes covered by an open request for the whole
+   * series or the whole season: the existing one, or a new pending one
+   * (no votes, same title and source as the request that covers it). Lets
+   * someone take a few episodes of a series asked for whole; the whole
+   * request stays open until Reborn has all of it. Returns the requests' ids;
+   * episodes no open request covers are left out.
+   */
+  episodeRequests(tmdbId: number, episodes: { season: number; episode: number }[]): number[] {
+    const open = OPEN.map((s) => `'${s}'`).join(",");
+    const covers = this.db.prepare(
+      `${SELECT} WHERE kind = 'series' AND tmdb_id = ? AND episode = ${WHOLE} AND (season = ${WHOLE} OR season = ?) AND status IN (${open})
+       ORDER BY season DESC LIMIT 1`,
+    );
+    const ins = this.db.prepare(
+      `INSERT OR IGNORE INTO requests (kind, tmdb_id, season, episode, votes, title, year, poster_path, source, created_at, updated_at)
+       VALUES ('series', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+    );
+    const ids: number[] = [];
+    const t = now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const { season, episode } of episodes) {
+        checkTarget({ kind: "series", tmdbId, season, episode });
+        const target: Target = { kind: "series", tmdbId, season, episode };
+        let r = this.findRequest(target);
+        if (!r) {
+          const parent = covers.get(tmdbId, season) as Record<string, unknown> | undefined;
+          if (!parent) continue;
+          const p = toRow(parent);
+          ins.run(tmdbId, season, episode, p.title, p.year, p.poster_path, p.source, t, t);
+          r = this.findRequest(target);
+        }
+        if (r) ids.push(r.id);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return ids;
+  }
+
   /** A cached TMDB answer younger than `maxAgeS`, or null. */
   cached<T>(key: string, maxAgeS: number): T | null {
     const r = this.db.prepare("SELECT json, fetched_at FROM tmdb_cache WHERE key = ?").get(key) as { json: string; fetched_at: number } | undefined;

@@ -369,6 +369,10 @@ function card(g) {
 let detail = null;
 /** Requests ticked in the dialog. */
 const selected = new Set();
+/** Ticked episodes with no request of their own yet ("season:episode"), covered by a whole request. */
+const selectedEps = new Set();
+/** Episodes Reborn has, by "id:season" (null when it cannot tell). */
+const episodeHave = new Map();
 /** Show done and rejected requests too. */
 let showClosed = false;
 /** Episode names by "id:season" (loaded when a season opens). */
@@ -380,6 +384,7 @@ async function openDetail(type, id) {
   const dlg = $("detail");
   if (!dlg.open) {
     selected.clear();
+    selectedEps.clear();
     showClosed = false;
     $("detail-body").replaceChildren(el("p", { class: "muted" }, "Cargando…"));
     dlg.showModal();
@@ -474,19 +479,54 @@ async function loadEpisodeNames(id, season, box) {
   try {
     const r = await call("GET", `/api/tv/${id}/season/${season}`);
     episodeNames.set(key, new Map(r.episodes.map((e) => [e.episode, e])));
+    episodeHave.set(key, r.have ? new Set(r.have) : null);
     if (detail?.tmdb_id === id && box.isConnected) renderDetail();
   } catch {
     episodeNames.delete(key);
   }
 }
 
-function seasonBlock(g, season, rows, commonNote) {
+/** A ticked episode no request covers by itself yet: it becomes one when acted on. */
+function virtualLine(season, e, label, sub, have) {
+  const key = `${season}:${e}`;
+  const tick = me && !have ? el("input", { type: "checkbox", "aria-label": `Seleccionar ${label}` }) : null;
+  if (tick) {
+    tick.checked = selectedEps.has(key);
+    tick.addEventListener("change", () => {
+      if (tick.checked) selectedEps.add(key);
+      else selectedEps.delete(key);
+      renderBar();
+      for (const s of document.querySelectorAll(".season")) s.dispatchEvent(new Event("sync"));
+    });
+  }
+  return el(
+    "li",
+    { class: have ? "closed" : "" },
+    me ? el("label", { class: "tick" }, tick) : null,
+    el(
+      "div",
+      { class: "body" },
+      el("div", { class: "t" }, label, sub ? el("span", { class: "muted" }, ` · ${sub}`) : null),
+      have ? el("div", { class: "muted small" }, "ya está en Reborn") : null,
+    ),
+    have ? chip("En Reborn", "good") : statusChip("pending"),
+  );
+}
+
+function seasonBlock(g, season, rows, commonNote, wholeSeries) {
   const info = g.info?.seasons?.find((s) => s.season === season);
-  const names = episodeNames.get(`${g.tmdb_id}:${season}`);
+  const key = `${g.tmdb_id}:${season}`;
+  const names = episodeNames.get(key);
+  const haveSet = episodeHave.get(key);
   const eps = rows.filter((r) => r.episode !== null);
   const whole = rows.filter((r) => r.episode === null);
+  // asked for whole (the season or the series): every episode can be picked
+  const coverWhole = whole.some((r) => OPEN_STATUSES.has(r.status)) ? "pedida la temporada entera" : wholeSeries ? "pedida la serie completa" : null;
+  const byEp = new Map(eps.map((r) => [r.episode, r]));
+  const virtual = coverWhole && names ? [...names.keys()].filter((e) => !byEp.has(e)).sort((a, b) => a - b) : [];
+  const freeVirtual = virtual.filter((e) => !haveSet?.has(e));
   const changeable = rows.filter(canChange);
-  const all = me && changeable.length ? el("input", { type: "checkbox", "aria-label": `Seleccionar ${seasonName(season).toLowerCase()}` }) : null;
+  const all = me && (changeable.length || coverWhole) ? el("input", { type: "checkbox", "aria-label": `Seleccionar ${seasonName(season).toLowerCase()}` }) : null;
   const counts = {};
   for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
   const box = el(
@@ -500,7 +540,9 @@ function seasonBlock(g, season, rows, commonNote) {
       el(
         "span",
         { class: "muted small grow-text" },
-        [whole.length ? "temporada entera" : null, eps.length ? `${eps.length}${info?.episodes ? ` de ${info.episodes}` : ""} ${eps.length === 1 && !info?.episodes ? "capítulo" : "capítulos"}` : null].filter(Boolean).join(" + "),
+        coverWhole
+          ? `${coverWhole}${info?.episodes ? ` · ${info.episodes} capítulos` : ""}${haveSet?.size ? `, ${haveSet.size} ya en Reborn` : ""}`
+          : [whole.length ? "temporada entera" : null, eps.length ? `${eps.length}${info?.episodes ? ` de ${info.episodes}` : ""} ${eps.length === 1 && !info?.episodes ? "capítulo" : "capítulos"}` : null].filter(Boolean).join(" + "),
       ),
       ...Object.entries(counts).map(([s, n]) => chip(`${n} ${STATUS_SHORT[s] ?? s}`, STATUS_TONE[s])),
     ),
@@ -508,22 +550,31 @@ function seasonBlock(g, season, rows, commonNote) {
       "ul",
       { class: "list eps" },
       ...whole.map((x) => line(x, "Temporada entera", null, commonNote)),
-      ...eps.map((x) => {
-        const e = names?.get?.(x.episode);
-        return line(x, `T${season}E${String(x.episode).padStart(2, "0")}`, e?.name ?? null, commonNote);
-      }),
+      ...(coverWhole && !names
+        ? [el("li", {}, el("div", { class: "body muted small" }, g.info ? "Cargando los capítulos…" : "TMDB no da la lista de capítulos de esta temporada."))]
+        : []),
+      ...[...eps.map((x) => [x.episode, x]), ...virtual.map((e) => [e, null])]
+        .sort((a, b) => a[0] - b[0])
+        .map(([e, x]) => {
+          const label = `T${season}E${String(e).padStart(2, "0")}`;
+          const name = names?.get?.(e)?.name ?? null;
+          return x ? line(x, label, name, commonNote) : virtualLine(season, e, label, name, !!haveSet?.has(e));
+        }),
     ),
   );
   const sync = () => {
     if (!all) return;
-    const n = changeable.filter((r) => selected.has(r.id)).length;
-    all.checked = n > 0 && n === changeable.length;
-    all.indeterminate = n > 0 && n < changeable.length;
+    const total = changeable.length + freeVirtual.length;
+    const n = changeable.filter((r) => selected.has(r.id)).length + freeVirtual.filter((e) => selectedEps.has(`${season}:${e}`)).length;
+    all.checked = n > 0 && n === total;
+    all.indeterminate = n > 0 && n < total;
   };
   box.addEventListener("sync", sync);
   sync();
   all?.addEventListener("change", () => {
     for (const r of changeable) all.checked ? selected.add(r.id) : selected.delete(r.id);
+    for (const e of freeVirtual) all.checked ? selectedEps.add(`${season}:${e}`) : selectedEps.delete(`${season}:${e}`);
+    if (coverWhole && !names && g.info) loadEpisodeNames(g.tmdb_id, season, box);
     renderDetail();
   });
   box.addEventListener("toggle", () => {
@@ -550,11 +601,14 @@ function renderDetail() {
   const commonNote = rows.length > 1 ? [...noteCount].sort((a, b) => b[1] - a[1])[0]?.[0] : undefined;
   const parts = [];
   if (g.type === "movie" || rows.some((r) => r.season === null)) {
-    parts.push(el("ul", { class: "list eps" }, ...rows.filter((r) => r.season === null).map((x) => line(x, g.type === "movie" ? "Película" : "Serie completa", null, commonNote))));
+    parts.push(el("ul", { class: "list eps" }, ...rows.filter((r) => r.season === null).map((x) => line(x, g.type === "movie" ? "Película" : "Serie completa", g.type === "movie" ? null : "abre una temporada y marca los capítulos que puedas subir", commonNote))));
   }
-  const seasons = [...new Set(rows.filter((r) => r.season !== null).map((r) => r.season))].sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
+  // a whole series asked for: every season shows, so a few episodes can be picked
+  const wholeSeries = g.type === "series" && g.requests.some((r) => r.season === null && OPEN_STATUSES.has(r.status));
+  const fromSheet = wholeSeries ? (g.info?.seasons ?? []).filter((s) => s.season > 0 && s.episodes > 0).map((s) => s.season) : [];
+  const seasons = [...new Set([...rows.filter((r) => r.season !== null).map((r) => r.season), ...fromSheet])].sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
   if (seasons.length === 1 && openSeasons.size === 0) openSeasons.add(seasons[0]);
-  for (const s of seasons) parts.push(seasonBlock(g, s, rows.filter((r) => r.season === s), commonNote));
+  for (const s of seasons) parts.push(seasonBlock(g, s, rows.filter((r) => r.season === s), commonNote, wholeSeries));
   const changeable = rows.filter(canChange);
   const head = el(
     "div",
@@ -579,19 +633,22 @@ function renderDetail() {
 function renderBar() {
   const bar = $("detail-bar");
   const ids = [...selected];
-  if (!me || !detail || ids.length === 0) return bar.replaceChildren(), bar.classList.add("hidden");
-  const rows = detail.requests.filter((r) => selected.has(r.id));
+  const eps = [...selectedEps];
+  const n = ids.length + eps.length;
+  if (!me || !detail || n === 0) return bar.replaceChildren(), bar.classList.add("hidden");
+  // episodes with no request of their own are pending
+  const rows = [...detail.requests.filter((r) => selected.has(r.id)), ...eps.map(() => ({ status: "pending" }))];
   const allowed = DECISIONS.filter(([s]) => (!me.uploader || UPLOADER_ALLOWED.has(s)) && rows.some((r) => r.status !== s));
   bar.classList.remove("hidden");
   bar.replaceChildren(
-    el("span", { class: "grow-text" }, plural(ids.length, "seleccionada", "seleccionadas")),
+    el("span", { class: "grow-text" }, plural(n, "seleccionada", "seleccionadas")),
     ...allowed.map(([s, label, cls]) => {
       const text = s === "pending" && rows.every((r) => r.status === "in_progress") ? "Soltar" : label;
       const b = el("button", { type: "button", class: cls }, text);
       b.addEventListener("click", () => decideMany(ids, s, b));
       return b;
     }),
-    el("button", { type: "button", class: "secondary", onclick: () => (selected.clear(), renderDetail()) }, "Cancelar"),
+    el("button", { type: "button", class: "secondary", onclick: () => (selected.clear(), selectedEps.clear(), renderDetail()) }, "Cancelar"),
   );
 }
 
@@ -604,8 +661,14 @@ async function decideMany(ids, status, button) {
   }
   button.disabled = true;
   try {
-    const r = await call("POST", "/api/requests/status", { auth: token, body: note === undefined ? { ids, status } : { ids, status, note } });
+    const episodes = [...selectedEps].map((k) => {
+      const [season, episode] = k.split(":").map(Number);
+      return { season, episode };
+    });
+    const body = { ids, status, ...(note === undefined ? {} : { note }), ...(episodes.length ? { tmdb_id: detail.tmdb_id, episodes } : {}) };
+    const r = await call("POST", "/api/requests/status", { auth: token, body });
     selected.clear();
+    selectedEps.clear();
     notice($("detail-msg"), r.skipped.length ? `${plural(r.changed.length, "cambiada", "cambiadas")}; ${plural(r.skipped.length, "la tiene", "las tiene")} otra persona en curso.` : `${plural(r.changed.length, "cambiada", "cambiadas")}.`, r.skipped.length === 0);
     await openDetail(detail.type, detail.tmdb_id);
     loadList();
