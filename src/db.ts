@@ -5,10 +5,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type Kind = "movie" | "series";
-export type Status = "pending" | "approved" | "in_progress" | "rejected" | "done";
-export const STATUSES: readonly Status[] = ["pending", "approved", "in_progress", "rejected", "done"];
+export type Status = "pending" | "in_progress" | "rejected" | "done";
+export const STATUSES: readonly Status[] = ["pending", "in_progress", "rejected", "done"];
 /** Still open: anyone may vote, a collaborator may take it. */
-export const OPEN: readonly Status[] = ["pending", "approved", "in_progress"];
+export const OPEN: readonly Status[] = ["pending", "in_progress"];
 
 /** Stored in `season` for a film or a whole series, and in `episode` for a whole season. */
 const WHOLE = -1;
@@ -95,10 +95,11 @@ const MIGRATIONS = [
      json TEXT NOT NULL,
      fetched_at INTEGER NOT NULL
    );`,
-  // Letting a request go puts it back to pending: those an uploader let go
-  // before (left «approved» in their name) are pending again.
+  // «Aceptada» (approved) is gone: letting a request go puts it back to
+  // pending, and the ones left «approved» are pending and nobody's again.
+  // (The column's CHECK still allows it; nothing writes it any more.)
   `UPDATE requests SET status = 'pending', handled_by = NULL, handled_by_token = NULL, handled_by_worker = NULL
-     WHERE status = 'approved' AND handled_by_worker IS NOT NULL;`,
+     WHERE status = 'approved';`,
 ];
 
 export const now = () => Math.floor(Date.now() / 1000);

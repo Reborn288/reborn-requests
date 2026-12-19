@@ -13,7 +13,7 @@ subidores entren con su token de Reborn desde la app. Se despliega aparte (pensa
   pide una película, una serie completa o una temporada (con un apodo
   opcional) y vota lo que ya han pedido otros.
 - **Colaboradores**: en la misma página entran con un token propio de esta
-  web (`rq_…`) y aceptan, rechazan o marcan como hechas las peticiones, con
+  web (`rq_…`) y cogen («En curso»), rechazan o marcan como hechas las peticiones, con
   una nota opcional. Queda a la vista quién lo decidió.
 - **Subidores**: desde la app de Reborn, con el token de su worker (solo los
   que tienen nick). Ven las peticiones, se quedan una («En curso», nadie más

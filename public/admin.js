@@ -28,7 +28,6 @@ function logout() {
 
 const ACTIONS = [
   ["in_progress", "En curso", ""],
-  ["approved", "Aceptar", "outline"],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],

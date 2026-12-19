@@ -42,13 +42,17 @@ export interface Config {
 /** The HTTP server plus the periodic check, which tests run by hand. */
 export type App = Server & { sweep(): Promise<number> };
 
+/** Statuses an uploader may set: take it, let it go (back to pending), or say it is done. */
+const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "pending", "done"];
 /**
- * Statuses an uploader may set: take it, let it go (back to pending), or say
- * it is done. Apps before 0.1.45 let go with «approved»: it means pending too.
+ * A status from a client. «approved» («Aceptada») no longer exists: apps
+ * before 0.1.45 let a request go with it, so it means pending.
  */
-const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "pending", "approved", "done"];
-/** What an uploader's status means: letting go always goes back to pending. */
-const uploaderStatus = (me: Who, s: Status): Status => (me.worker && s === "approved" ? "pending" : s);
+function parseStatus(v: unknown): Status {
+  const s = v === "approved" ? "pending" : v;
+  if (!STATUSES.includes(s as Status)) throw new HttpError(400, "invalid", "unknown status");
+  return s as Status;
+}
 /** Uploads reported per hour and uploader. */
 export const UPLOADS_PER_HOUR = 600;
 /** «En curso» requests checked against Reborn per sweep. */
@@ -652,21 +656,21 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       // several at once: a few episodes, a whole season…
       const me = collaborator(req);
       const b = await readJson(req);
-      if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-      if (me.worker && !UPLOADER_STATUSES.includes(b.status as Status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
+      const status = parseStatus(b.status);
+      if (me.worker && !UPLOADER_STATUSES.includes(status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
       const ids = Array.isArray(b.ids) ? b.ids.map(Number) : [];
       if (ids.length === 0 || ids.length > BULK_MAX || ids.some((n: number) => !Number.isInteger(n) || n <= 0)) {
         throw new HttpError(400, "invalid", `1 to ${BULK_MAX} request ids`);
       }
-      return send(res, 200, store.setStatusMany(ids, uploaderStatus(me, b.status as Status), b.note === undefined ? undefined : String(b.note ?? ""), me));
+      return send(res, 200, store.setStatusMany(ids, status, b.note === undefined ? undefined : String(b.note ?? ""), me));
     }
     const decide = path.match(/^\/api\/requests\/(\d+)\/status$/);
     if (decide && m === "POST") {
       const me = collaborator(req);
       const b = await readJson(req);
-      if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-      if (me.worker && !UPLOADER_STATUSES.includes(b.status as Status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
-      store.setStatus(parseId(decide[1]), uploaderStatus(me, b.status as Status), b.note === undefined ? undefined : String(b.note ?? ""), me);
+      const status = parseStatus(b.status);
+      if (me.worker && !UPLOADER_STATUSES.includes(status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
+      store.setStatus(parseId(decide[1]), status, b.note === undefined ? undefined : String(b.note ?? ""), me);
       return send(res, 204, undefined);
     }
 
@@ -720,8 +724,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
         }
         if (parts.length === 2 && m === "POST") {
           const b = await readJson(req);
-          if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null, admin: true });
+          store.setStatus(parseId(parts[1]), parseStatus(b.status), b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null, admin: true });
           return send(res, 204, undefined);
         }
         if (parts.length === 2 && m === "DELETE") {

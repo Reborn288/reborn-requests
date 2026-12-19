@@ -251,14 +251,19 @@ describe("with TMDB", () => {
     const open = await req(e.base, "GET", "/api/requests");
     assert.equal(open.body.total, 2);
 
-    // a collaborator accepts and then marks it done, with a note
+    // a collaborator takes it and then marks it done, with a note; «approved»
+    // (from older apps) no longer exists and means pending
     const admin = await adminSession(e.base);
     const luis = await newToken(e.base, admin, "Luis");
     assert.deepEqual((await req(e.base, "GET", "/api/me", { auth: luis.token })).body, { label: "Luis" });
-    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "approved" } })).status, 204);
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "in_progress" } })).status, 204);
     let r = (await req(e.base, "GET", "/api/requests")).body.items.find((x: { id: number }) => x.id === id);
-    assert.equal(r.status, "approved");
+    assert.equal(r.status, "in_progress");
     assert.equal(r.handled_by, "Luis");
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "approved" } })).status, 204);
+    r = (await req(e.base, "GET", "/api/requests")).body.items.find((x: { id: number }) => x.id === id);
+    assert.equal(r.status, "pending");
+    assert.equal(r.handled_by, null);
     assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "done", note: " Ya está " } })).status, 204);
     assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "nope" } })).status, 400);
     assert.equal((await req(e.base, "POST", "/api/requests/9999/status", { auth: luis.token, body: { status: "done" } })).status, 404);
@@ -839,15 +844,17 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
       PRAGMA user_version = 1;`);
     old.close();
     const s = new Store(path);
-    const r = s.listRequests({ statuses: ["approved"] }).items[0]!;
+    const r = s.getRequest(1)!;
+    assert.equal(r.status, "pending", "«Aceptada» is gone: pending again");
+    assert.equal(r.handled_by, null);
     assert.equal(r.title, "Blade Runner");
     assert.equal(r.votes, 3);
     assert.equal(r.source, null);
-    assert.equal(s.listTokens()[0]!.handled, 1);
+    assert.equal(s.listTokens()[0]!.label, "Luis", "tokens are kept (its «Aceptada» went back to nobody)");
     s.setStatus(r.id, "in_progress", undefined, { label: "Luis", token: 1 });
     assert.equal(s.getRequest(r.id)!.status, "in_progress");
     s.close();
-    // one an uploader let go («approved» in their name) is pending again once migrated
+    // one left «approved» (an uploader's or a collaborator's) is pending again once migrated
     const db = new DatabaseSync(path);
     db.exec(`UPDATE requests SET status = 'approved', handled_by = 'ana', handled_by_worker = 'w-ana';
       INSERT INTO requests (kind, tmdb_id, status, votes, title, handled_by, handled_by_token, created_at, updated_at)
@@ -855,11 +862,12 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
       PRAGMA user_version = 4;`);
     db.close();
     const again = new Store(path);
-    const let_go = again.getRequest(r.id)!;
-    assert.equal(let_go.status, "pending");
-    assert.equal(let_go.handled_by, null);
-    assert.equal(let_go.handled_by_worker, null);
-    assert.equal(again.findRequest({ kind: "movie", tmdbId: 79, season: null, episode: null })!.status, "approved", "a collaborator's «Aceptada» stays");
+    for (const x of [again.getRequest(r.id)!, again.findRequest({ kind: "movie", tmdbId: 79, season: null, episode: null })!]) {
+      assert.equal(x.status, "pending");
+      assert.equal(x.handled_by, null);
+      assert.equal(x.handled_by_worker, null);
+      assert.equal(x.handled_by_token, null);
+    }
     again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

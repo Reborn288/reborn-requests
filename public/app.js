@@ -280,13 +280,12 @@ function closePick() {
 
 const DECISIONS = [
   ["in_progress", "En curso", ""],
-  ["approved", "Aceptar", "outline"],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
 const UPLOADER_ALLOWED = new Set(["in_progress", "pending", "done"]);
-const OPEN_STATUSES = new Set(["pending", "approved", "in_progress"]);
+const OPEN_STATUSES = new Set(["pending", "in_progress"]);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const seasonName = (s) => (s === 0 ? "Especiales" : `Temporada ${s}`);
 
@@ -322,7 +321,7 @@ function whoLines(x) {
     x.nick ? `pedida por ${x.nick}` : null,
     x.source ? `falta respecto a ${x.source}` : null,
     x.handled_by && x.status !== "pending"
-      ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
+      ? `${{ in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
       : x.status === "done"
         ? "hecha (ya en Reborn)"
         : null,
@@ -536,8 +535,8 @@ function seasonBlock(g, season, rows, commonNote) {
   if (openSeasons.has(season)) box.open = true;
   return box;
 }
-const STATUS_SHORT = { pending: "pendientes", approved: "aceptadas", in_progress: "en curso", done: "hechas", rejected: "no aceptadas" };
-const STATUS_TONE = { pending: "warn", approved: "info", in_progress: "accent", done: "good", rejected: "bad" };
+const STATUS_SHORT = { pending: "pendientes", in_progress: "en curso", done: "hechas", rejected: "no aceptadas" };
+const STATUS_TONE = { pending: "warn", in_progress: "accent", done: "good", rejected: "bad" };
 /** Seasons left open in the dialog (kept across reloads of the same title). */
 const openSeasons = new Set();
 
