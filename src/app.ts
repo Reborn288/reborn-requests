@@ -582,7 +582,19 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
       const n = Number(episodes[2]);
       if (!Number.isInteger(n) || n > 500) throw new HttpError(404, "not_found", "not found");
-      return send(res, 200, { episodes: await episodesOf(parseId(episodes[1]), n) });
+      const id = parseId(episodes[1]);
+      const list = await episodesOf(id, n);
+      // which of them Reborn already has (null when it cannot tell)
+      let have: number[] | null = null;
+      if (reborn.enabled) {
+        try {
+          const got = await reborn.season(id, n);
+          have = got === "all" ? list.map((e) => e.episode) : [...got].sort((x, y) => x - y);
+        } catch (e) {
+          console.warn("Reborn check failed:", (e as Error).message);
+        }
+      }
+      return send(res, 200, { episodes: list, have });
     }
     if (path === "/api/requests" && m === "GET") {
       // signed in (optional): each item says whether it is the caller's
@@ -659,6 +671,15 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const status = parseStatus(b.status);
       if (me.worker && !UPLOADER_STATUSES.includes(status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
       const ids = Array.isArray(b.ids) ? b.ids.map(Number) : [];
+      // single episodes of a series asked for whole (or a whole season): { tmdb_id, episodes: [{ season, episode }] }
+      const more = b.episodes === undefined ? [] : b.episodes;
+      if (!Array.isArray(more) || more.length > BULK_MAX) throw new HttpError(400, "invalid", "episodes must be a list");
+      if (more.length > 0) {
+        const tmdbId = Number(b.tmdb_id);
+        const eps = more.map((x: { season?: unknown; episode?: unknown }) => ({ season: Number(x?.season), episode: Number(x?.episode) }));
+        for (const x of eps) checkTarget({ kind: "series", tmdbId, season: x.season, episode: x.episode });
+        ids.push(...store.episodeRequests(tmdbId, eps));
+      }
       if (ids.length === 0 || ids.length > BULK_MAX || ids.some((n: number) => !Number.isInteger(n) || n <= 0)) {
         throw new HttpError(400, "invalid", `1 to ${BULK_MAX} request ids`);
       }
