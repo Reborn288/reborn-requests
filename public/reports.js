@@ -1,7 +1,7 @@
-// «Reportes»: anyone finds a title Reborn already has, picks what fails (the
-// film, the series, a season or an episode), says why and sends it; the same
-// title, scope and reason adds «a mí también» to the report already open.
-// With a collaborator or uploader token, each report also gets En revisión /
+// «Reportes»: anyone searches Reborn's catalog, picks the version that fails
+// (a film, an episode or a season pack), says why and sends it; the same
+// version and reason adds «a mí también» to the report already open. With a
+// collaborator or uploader token, each report also gets En revisión /
 // Resuelto / Descartar.
 import { ApiError, call, chip, el, notice, poster, REASONS, reasonText, reportStatusChip, reportWho, titleOf, tmdbLink, what } from "./common.js";
 
@@ -9,11 +9,11 @@ const NICK_KEY = "reborn.requests.nick";
 const $ = (id) => document.getElementById(id);
 
 const ERRORS = {
-  rate_limited: "Has llegado al límite de reportes por hoy. Inténtalo mañana.",
-  not_on_tmdb: "Ese título no está en TMDB.",
+  rate_limited: "Has llegado al límite por ahora. Inténtalo más tarde.",
   busy: "Hay mucha gente buscando; inténtalo en unos segundos.",
-  not_in_reborn: "Reborn no tiene eso, así que no hay nada que reportar: pídelo en «Peticiones».",
-  no_search: "La búsqueda por título no está disponible.",
+  reborn: "El catálogo de Reborn no responde ahora mismo. Inténtalo más tarde.",
+  no_catalog: "El buscador del catálogo no está disponible ahora mismo.",
+  search_again: "Vuelve a buscarlo en el catálogo y elígelo otra vez.",
   taken: "Ese reporte lo está revisando otra persona.",
   forbidden: "No tienes permiso para esa acción.",
 };
@@ -21,8 +21,8 @@ const errText = (e) => (e instanceof ApiError ? (ERRORS[e.code] ?? e.message) : 
 
 /** { token(), me(), logout() } from the page. */
 let ctx = null;
-let kind = "movie";
-let rebornOn = false;
+/** "" (all), "movie" or "series". */
+let kind = "";
 let listKind = "active";
 let listType = "";
 let listQuery = "";
@@ -30,15 +30,37 @@ let listSeq = 0;
 let listTimer = 0;
 let shown = 0;
 let loaded = false;
-/** The title being reported: { kind, tmdb_id, title, year, poster, in_reborn, seasons }. */
+/** The version being reported, as the catalog search gave it. */
 let picked = null;
 
-// ───── autocomplete ─────
+// ───── catalog search ─────
 
 let suggestions = [];
 let active = -1;
 let typingTimer = 0;
 let seq = 0;
+
+const opt = (value, text) => el("option", { value }, text);
+const pad = (n) => String(n).padStart(2, "0");
+
+/** «Película», «T2 · capítulo 3», «Temporada 2 completa». */
+function scopeOf(i) {
+  if (i.kind === "movie") return "Película";
+  if (i.season === null) return "Serie";
+  if (i.episode === null) return `${i.season === 0 ? "Especiales" : `Temporada ${i.season}`} completa`;
+  return `S${pad(i.season)}E${pad(i.episode)}`;
+}
+
+function size(b) {
+  if (!b) return null;
+  const gb = b / 1024 ** 3;
+  return gb >= 1 ? `${gb.toLocaleString("es-ES", { maximumFractionDigits: 1 })} GB` : `${Math.round(b / 1024 ** 2)} MB`;
+}
+
+/** The facts of a version on one line: title, scope, quality, languages, size. */
+function facts(i) {
+  return [i.show ? `${i.show}${i.year ? ` (${i.year})` : ""}` : null, scopeOf(i), i.resolution, i.language, size(i.size)].filter(Boolean).join(" · ");
+}
 
 function closeSuggest() {
   $("r-suggest").classList.add("hidden");
@@ -48,21 +70,14 @@ function closeSuggest() {
 
 function renderSuggest() {
   const box = $("r-suggest");
-  if (suggestions.length === 0) box.replaceChildren(el("li", { class: "muted empty" }, "Sin resultados."));
+  if (suggestions.length === 0) box.replaceChildren(el("li", { class: "muted empty" }, "Nada en el catálogo con eso."));
   else {
     box.replaceChildren(
       ...suggestions.map((h, i) => {
         const li = el(
           "li",
           { role: "option", id: `r-opt-${i}`, "aria-selected": String(i === active), class: i === active ? "active" : "" },
-          poster(h.poster, true),
-          el(
-            "div",
-            { class: "s-body" },
-            el("div", { class: "t" }, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null),
-            h.original_title && h.original_title !== h.title ? el("div", { class: "muted small" }, h.original_title) : null,
-          ),
-          h.in_reborn === true ? chip("En Reborn", "good") : h.in_reborn === false ? chip("No está en Reborn") : null,
+          el("div", { class: "s-body" }, el("div", { class: "rel" }, h.name), el("div", { class: "muted small" }, facts(h))),
         );
         li.addEventListener("mousedown", (e) => {
           e.preventDefault();
@@ -81,12 +96,13 @@ function renderSuggest() {
 async function suggest(q) {
   const mine = ++seq;
   try {
-    const r = await call("GET", `/api/search?${new URLSearchParams({ type: kind, q })}`);
+    const params = new URLSearchParams({ q });
+    if (kind) params.set("type", kind);
+    const r = await call("GET", `/api/catalog?${params}`);
     if (mine !== seq) return;
-    suggestions = r.results.slice(0, 10);
+    suggestions = r.items.slice(0, 30);
     active = -1;
     renderSuggest();
-    if (rebornOn && suggestions.length) markReborn(mine, kind, suggestions);
   } catch (e) {
     if (mine === seq) {
       closeSuggest();
@@ -95,83 +111,18 @@ async function suggest(q) {
   }
 }
 
-async function markReborn(mine, k, hits) {
-  try {
-    const r = await call("GET", `/api/reborn?${new URLSearchParams({ type: k, ids: hits.map((h) => h.tmdb_id).join(",") })}`);
-    for (const h of hits) h.in_reborn = r.have[h.tmdb_id] === true;
-    if (mine === seq && !$("r-suggest").classList.contains("hidden")) renderSuggest();
-    if (picked && hits.includes(picked.src)) showPickStatus();
-  } catch {
-    /* no marks */
-  }
-}
-
-// ───── picked title ─────
-
-const opt = (value, text) => el("option", { value }, text);
-const seasonName = (s) => (s === 0 ? "Especiales" : `Temporada ${s}`);
-
-/** Episodes of a season that can be reported: those Reborn has, or all when it cannot tell. */
-function reportable(season) {
-  if (season.have) return season.complete ? Array.from({ length: season.episodes }, (_, i) => i + 1) : season.have;
-  return Array.from({ length: season.episodes }, (_, i) => i + 1);
-}
-
-function fillEpisodes() {
-  const s = $("r-season-sel").value;
-  const season = picked?.seasons?.find((x) => String(x.season) === s);
-  const eps = season ? reportable(season) : [];
-  $("r-episode-box").classList.toggle("hidden", !season || eps.length === 0);
-  if (!season) return;
-  $("r-episode-sel").replaceChildren(opt("", "Toda la temporada"), ...eps.map((n) => opt(String(n), `Capítulo ${n}`)));
-}
-
-/** `h`: a search hit or { tmdb_id } from a pasted link; `season`/`episode` preselect a series' scope. */
-async function choose(h, season = null, episode = null) {
+/** `h`: a version from the catalog, or null for a report with no title. */
+function choose(h) {
   closeSuggest();
-  $("rq").value = "";
   notice($("r-msg"), "");
-  picked = { kind, ...h, seasons: null, src: h };
-  $("r-pick-poster").replaceChildren(poster(h.poster, false, h.title ?? ""));
-  $("r-pick-title").replaceChildren(h.title ? el("span", {}, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null) : `TMDB ${h.tmdb_id}`);
-  $("r-pick-series").classList.toggle("hidden", kind !== "series");
+  picked = h ?? { untitled: true };
+  $("r-pick-title").textContent = h ? (h.show ?? h.name) : "Reporte sin título";
+  $("r-pick-sub").textContent = h ? facts(h) : "Para lo que no encuentras en el catálogo o no es de un título concreto. Cuéntalo con detalle.";
+  $("r-pick-release").textContent = h ? h.name : "";
+  $("r-subject-box").classList.toggle("hidden", !!h);
   $("r-pick").classList.remove("hidden");
-  showPickStatus();
-  if (kind === "series") {
-    // what was typed (a pasted link) stays chosen even if TMDB cannot list the seasons
-    $("r-season-sel").replaceChildren(opt("", "La serie en general"), ...(season !== null ? [opt(String(season), seasonName(season))] : []));
-    $("r-season-sel").value = season === null ? "" : String(season);
-    $("r-episode-sel").replaceChildren(opt("", "Toda la temporada"), ...(episode !== null ? [opt(String(episode), `Capítulo ${episode}`)] : []));
-    $("r-episode-sel").value = episode === null ? "" : String(episode);
-    $("r-episode-box").classList.toggle("hidden", season === null);
-    try {
-      const r = await call("GET", `/api/tv/${h.tmdb_id}/seasons`);
-      if (picked?.tmdb_id !== h.tmdb_id) return;
-      // only seasons Reborn has something of (all when it cannot tell)
-      const known = r.seasons.some((s) => s.have !== undefined);
-      picked.seasons = r.seasons.filter((s) => !known || s.complete || s.have?.length);
-      if (known && picked.seasons.length === 0) picked.src.in_reborn = false;
-      $("r-season-sel").replaceChildren(
-        opt("", "La serie en general"),
-        ...picked.seasons.map((s) => opt(String(s.season), seasonName(s.season))),
-      );
-      if (season !== null) $("r-season-sel").value = String(season);
-      fillEpisodes();
-      if (episode !== null) $("r-episode-sel").value = String(episode);
-      showPickStatus();
-    } catch (e) {
-      // without TMDB search (a pasted link), what was typed is what is reported
-      if (!(e instanceof ApiError && e.code === "no_search")) notice($("r-msg"), errText(e), false);
-    }
-  }
-  if (rebornOn && h.in_reborn === undefined && h.title) markReborn(-1, kind, [h]);
-  $("r-reason").focus();
-}
-
-function showPickStatus() {
-  const none = picked?.src.in_reborn === false;
-  $("r-send").disabled = none;
-  $("r-pick-status").replaceChildren(none ? chip("Reborn no lo tiene: no hay nada que reportar. Pídelo en «Peticiones».", "bad") : "");
+  syncDetailRequired();
+  (h ? $("r-reason") : $("r-subject")).focus();
 }
 
 function closePick() {
@@ -181,17 +132,16 @@ function closePick() {
 
 function syncDetailRequired() {
   const other = $("r-reason").value === "other";
-  $("r-detail-req").textContent = other ? "(obligatorio con «Otro»)" : "(opcional)";
-  $("r-detail").required = other;
+  const untitled = !!picked?.untitled;
+  $("r-detail-req").textContent = untitled ? "(obligatorio)" : other ? "(obligatorio con «Otro»)" : "(opcional)";
+  $("r-detail").required = other || untitled;
 }
 
 async function send() {
   if (!picked) return;
   const reason = $("r-reason").value;
   const detail = $("r-detail").value.trim();
-  if (reason === "other" && !detail) return notice($("r-msg"), "Cuenta qué pasa: con «Otro» hace falta.", false);
-  const season = picked.kind === "series" && $("r-season-sel").value !== "" ? Number($("r-season-sel").value) : null;
-  const episode = season !== null && !$("r-episode-box").classList.contains("hidden") && $("r-episode-sel").value !== "" ? Number($("r-episode-sel").value) : null;
+  if ((reason === "other" || picked.untitled) && !detail) return notice($("r-msg"), "Cuenta qué pasa: hace falta para poder revisarlo.", false);
   const nick = $("r-nick").value.trim();
   try {
     localStorage.setItem(NICK_KEY, nick);
@@ -201,20 +151,14 @@ async function send() {
   $("r-send").disabled = true;
   try {
     const r = await call("POST", "/api/reports", {
-      body: {
-        type: picked.kind,
-        tmdb_id: picked.tmdb_id,
-        season,
-        episode,
-        reason,
-        release: $("r-release").value.trim() || undefined,
-        detail: detail || undefined,
-        nick: nick || undefined,
-      },
+      body: picked.untitled
+        ? { untitled: true, subject: $("r-subject").value.trim() || undefined, reason, detail, nick: nick || undefined }
+        : { release_id: picked.id, reason, detail: detail || undefined, nick: nick || undefined },
     });
     notice($("r-msg"), r.created ? "¡Reporte enviado! Gracias." : r.counted ? "Ya estaba reportado: tu reporte suma a ese." : "Ya lo habías reportado hoy.", true);
-    $("r-release").value = "";
     $("r-detail").value = "";
+    $("r-subject").value = "";
+    $("rq").value = "";
     closePick();
     load();
   } catch (e) {
@@ -282,12 +226,12 @@ function row(x) {
   return el(
     "li",
     {},
-    poster(x.poster, true),
+    x.tmdb_id ? poster(x.poster, true) : el("div", { class: "poster small" }, el("span", { class: "poster-text" }, "?")),
     el(
       "div",
       { class: "body" },
       el("div", { class: "t" }, titleOf(x)),
-      el("div", { class: "small" }, el("strong", {}, reasonText(x.reason)), el("span", { class: "muted" }, ` · ${what(x)} · `), tmdbLink(x)),
+      el("div", { class: "small" }, el("strong", {}, reasonText(x.reason)), el("span", { class: "muted" }, ` · ${what(x)}${x.tmdb_id ? " · " : ""}`), tmdbLink(x)),
       x.release ? el("div", { class: "release muted" }, x.release) : null,
       x.detail ? el("div", { class: "detail small" }, x.detail) : null,
       x.note ? el("div", { class: "small note" }, el("span", { class: "muted" }, "Respuesta: "), x.note) : null,
@@ -335,15 +279,6 @@ export function showReports() {
   if (!loaded) load();
 }
 
-/** A TMDB id from a pasted link (themoviedb.org/movie/78-…, /tv/1399) or a bare number. */
-function parseTmdb(text) {
-  const t = text.trim();
-  const m = t.match(/themoviedb\.org\/(movie|tv)\/(\d+)/i);
-  if (m) return { kind: m[1].toLowerCase() === "tv" ? "series" : "movie", id: Number(m[2]) };
-  if (/^\d{1,8}$/.test(t) && Number(t) > 0) return { kind: null, id: Number(t) };
-  return null;
-}
-
 export function initReports(c) {
   ctx = c;
   $("r-nick").value = localStorage.getItem(NICK_KEY) ?? "";
@@ -354,9 +289,6 @@ export function initReports(c) {
     b.addEventListener("click", () => {
       kind = b.dataset.rkind;
       for (const o of document.querySelectorAll("[data-rkind]")) o.setAttribute("aria-pressed", String(o === b));
-      $("r-manual-series").classList.toggle("hidden", kind !== "series");
-      $("rq").placeholder = kind === "series" ? "Escribe el nombre de una serie que esté en Reborn" : "Escribe un título que esté en Reborn";
-      closePick();
       closeSuggest();
       suggestions = [];
       if ($("rq").value.trim().length >= 2) suggest($("rq").value.trim());
@@ -394,7 +326,7 @@ export function initReports(c) {
       seq++;
       return closeSuggest();
     }
-    typingTimer = setTimeout(() => suggest(q), 250);
+    typingTimer = setTimeout(() => suggest(q), 300);
   });
   $("rq").addEventListener("keydown", (e) => {
     const openList = !$("r-suggest").classList.contains("hidden") && suggestions.length > 0;
@@ -415,28 +347,14 @@ export function initReports(c) {
   $("rq").addEventListener("focus", () => {
     if (suggestions.length && $("rq").value.trim().length >= 2) renderSuggest();
   });
-  $("r-season-sel").addEventListener("change", fillEpisodes);
   $("r-pick-close").addEventListener("click", closePick);
   $("r-send").addEventListener("click", send);
-  for (const [id, max] of [["r-m-season", 3], ["r-m-episode", 4]]) {
-    $(id).addEventListener("input", () => ($(id).value = $(id).value.replace(/\D/g, "").slice(0, max)));
-  }
-  const fromLink = (e) => {
-    e.preventDefault();
-    const p = parseTmdb($("r-link").value);
-    if (!p) return notice($("r-msg"), "No es un enlace ni un id de TMDB válido.", false);
-    if (p.kind && p.kind !== kind) document.querySelector(`[data-rkind="${p.kind}"]`).click();
-    const num = (v) => (v.trim() === "" ? null : Number(v));
-    const season = kind === "series" ? num($("r-m-season").value) : null;
-    choose({ tmdb_id: p.id, title: null }, season, season !== null ? num($("r-m-episode").value) : null);
-  };
-  $("r-link-form").addEventListener("submit", fromLink);
-  $("r-link-go").addEventListener("click", fromLink);
+  $("r-untitled").addEventListener("click", () => choose(null));
 }
 
 /** What the server offers (from /api/info). */
 export function setReportsInfo(i) {
-  rebornOn = !!i.reborn;
-  $("r-search-box").classList.toggle("hidden", !i.search);
-  $("r-link-form").classList.toggle("hidden", !!i.search);
+  const on = i.catalog !== false;
+  $("r-search-box").classList.toggle("hidden", !on);
+  $("r-no-catalog").classList.toggle("hidden", on);
 }

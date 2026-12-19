@@ -104,55 +104,33 @@
       <section id="view-reports" class="hidden">
       <div class="card">
         <h1>Reporta un problema</h1>
-        <p class="muted small">¿Algo que ya está en Reborn no funciona? Búscalo, di qué le pasa y lo revisamos. Si es lo mismo que ya ha reportado otra persona, tu reporte suma a ese.</p>
+        <p class="muted small">¿Algo que ya está en Reborn no funciona? Búscalo en el catálogo, elige la versión que falla y di qué le pasa. Si es lo mismo que ya ha reportado otra persona, tu reporte suma a ese.</p>
         <div class="row spaced">
           <div class="seg" role="group" aria-label="Tipo">
-            <button type="button" data-rkind="movie" aria-pressed="true">Películas</button>
+            <button type="button" data-rkind="" aria-pressed="true">Todo</button>
+            <button type="button" data-rkind="movie" aria-pressed="false">Películas</button>
             <button type="button" data-rkind="series" aria-pressed="false">Series</button>
           </div>
         </div>
-        <div id="r-search-box" class="ac hidden">
-          <input id="rq" maxlength="100" placeholder="Escribe un título que esté en Reborn" aria-label="Buscar por título" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
-          <ul id="r-suggest" class="suggest hidden" role="listbox"></ul>
+        <div id="r-search-box" class="ac">
+          <input id="rq" maxlength="100" placeholder="Busca en el catálogo de Reborn: título, año, S01E02, 1080p…" aria-label="Buscar en el catálogo de Reborn" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
+          <ul id="r-suggest" class="suggest catalog hidden" role="listbox"></ul>
         </div>
-        <form id="r-link-form" class="hidden">
-          <p class="muted small">Pega el enlace de la película o serie en TMDB (themoviedb.org) o su número.</p>
-          <input id="r-link" maxlength="200" placeholder="https://www.themoviedb.org/movie/78" aria-label="Enlace o id de TMDB" />
-          <div id="r-manual-series" class="row mt hidden">
-            <div class="narrow">
-              <label for="r-m-season">Temporada (vacío = toda la serie)</label>
-              <input id="r-m-season" inputmode="numeric" maxlength="3" />
-            </div>
-            <div class="narrow">
-              <label for="r-m-episode">Capítulo (vacío = toda la temporada)</label>
-              <input id="r-m-episode" inputmode="numeric" maxlength="4" />
-            </div>
-          </div>
-          <button type="button" id="r-link-go" class="mt">Elegir</button>
-        </form>
+        <p id="r-no-catalog" class="muted small hidden">El buscador del catálogo no está disponible ahora mismo, pero puedes reportarlo sin título.</p>
+        <button id="r-untitled" type="button" class="outline mt">¿No está en el catálogo o es otra cosa? Reportar sin título</button>
 
         <div id="r-pick" class="pick hidden">
-          <div id="r-pick-poster"></div>
           <div class="pick-body">
             <div class="row"><div id="r-pick-title" class="t grow"></div><button id="r-pick-close" type="button" class="secondary" aria-label="Cerrar">✕</button></div>
-            <div id="r-pick-status"></div>
-            <div id="r-pick-series" class="row hidden">
-              <div class="narrow">
-                <label for="r-season-sel">Qué falla</label>
-                <select id="r-season-sel"></select>
-              </div>
-              <div id="r-episode-box" class="narrow hidden">
-                <label for="r-episode-sel">Capítulo</label>
-                <select id="r-episode-sel"></select>
-              </div>
+            <div id="r-pick-sub" class="muted small"></div>
+            <div id="r-pick-release" class="release muted"></div>
+            <div id="r-subject-box" class="hidden">
+              <label for="r-subject">De qué trata (opcional: el título que buscabas, la versión, la parte de la app…)</label>
+              <input id="r-subject" maxlength="200" autocomplete="off" />
             </div>
             <div class="narrow">
               <label for="r-reason">Motivo</label>
               <select id="r-reason"></select>
-            </div>
-            <div>
-              <label for="r-release">Versión afectada (opcional: nombre del archivo o calidad, p. ej. 1080p)</label>
-              <input id="r-release" maxlength="200" autocomplete="off" />
             </div>
             <div>
               <label for="r-detail">Qué pasa exactamente <span id="r-detail-req">(opcional)</span></label>

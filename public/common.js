@@ -66,6 +66,7 @@ export function poster(src, small = false, fallback = "") {
 }
 
 export function what(r) {
+  if (!r.type) return "Sin título asociado";
   if (r.type === "movie") return "Película";
   if (r.season === null) return "Serie completa";
   const season = r.season === 0 ? "especiales" : `temporada ${r.season}`;
@@ -73,10 +74,11 @@ export function what(r) {
 }
 
 export function titleOf(r) {
-  return el("span", {}, r.title ?? `TMDB ${r.tmdb_id}`, r.year ? el("span", { class: "muted" }, ` (${r.year})`) : null);
+  return el("span", {}, r.title ?? (r.tmdb_id ? `TMDB ${r.tmdb_id}` : "Sin título"), r.year ? el("span", { class: "muted" }, ` (${r.year})`) : null);
 }
 
 export function tmdbLink(r) {
+  if (!r.tmdb_id) return null;
   return el(
     "a",
     { href: `https://www.themoviedb.org/${r.type === "series" ? "tv" : "movie"}/${r.tmdb_id}`, target: "_blank", rel: "noreferrer" },

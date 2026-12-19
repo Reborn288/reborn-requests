@@ -39,7 +39,7 @@ import {
   TakenError,
   type Who,
 } from "./db.ts";
-import { Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
+import { type CatalogItem, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
 import { backdropUrl, type Episode, posterUrl, type Season, type Sheet, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
@@ -85,6 +85,9 @@ export const ASKS_PER_DAY = 10;
 export const REPORTS_PER_DAY = 10;
 /** Reports per page of the list. */
 const REPORTS_PAGE = 40;
+/** Versions found in Reborn's catalog that a report may name, and for how long. */
+const SEEN_MAX = 20_000;
+const SEEN_TTL_MS = 6 * 3600_000;
 /** Distinct (address, title) votes remembered per day; past it no more votes count. */
 const VOTES_SEEN_MAX = 200_000;
 const SEARCH_TTL_MS = 10 * 60_000;
@@ -263,6 +266,7 @@ function reportView(r: ReportRow, me?: Who) {
     episode: r.episode,
     reason: r.reason,
     release: r.release,
+    release_id: r.release_id,
     detail: r.detail,
     status: r.status,
     votes: r.votes,
@@ -300,6 +304,23 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
   const asks = new Limiter(86_400_000, ASKS_PER_DAY);
   const uploads = new Limiter(3600_000, UPLOADS_PER_HOUR);
   const reportsLimit = new Limiter(86_400_000, REPORTS_PER_DAY);
+  /**
+   * Versions this site showed from Reborn's catalog search, by id: a report
+   * names one by its id and the rest (title, season, episode, release name)
+   * is taken from here, not from the client.
+   */
+  const seen = new Map<string, { at: number; item: CatalogItem }>();
+  const remember = (items: CatalogItem[]) => {
+    const t = Date.now();
+    for (const it of items) {
+      seen.delete(it.id);
+      if (seen.size >= SEEN_MAX) {
+        const oldest = seen.keys().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+      seen.set(it.id, { at: t, item: it });
+    }
+  };
   /** "address|title" already counted today: one vote per address, title and day. */
   let voted = { day: -1, seen: new Set<string>() };
   const firstVote = (ip: string, key: string) => {
@@ -529,7 +550,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     if (m === "GET" && path === "/healthz") return send(res, 200, { ok: true });
 
     // ───── public ─────
-    if (path === "/api/info" && m === "GET") return send(res, 200, { search: tmdb.enabled, reborn: reborn.enabled, reports: true });
+    if (path === "/api/info" && m === "GET") return send(res, 200, { search: tmdb.enabled, reborn: reborn.enabled, reports: true, catalog: reborn.enabled });
     if (path === "/api/reborn" && m === "GET") {
       // which of these titles Reborn has (films: the film; series: anything)
       if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
@@ -715,6 +736,24 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     }
 
     // ───── reports ─────
+    if (path === "/api/catalog" && m === "GET") {
+      // Reborn's catalog by text: what can be reported, version by version
+      if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
+      if (!reborn.enabled) throw new HttpError(503, "no_catalog", "Reborn's catalog cannot be searched");
+      const q = (url.searchParams.get("q") ?? "").replace(/\p{Cc}/gu, "").trim();
+      if ([...q].length < 2 || [...q].length > 100) throw new HttpError(400, "invalid", "the search must have 2 to 100 characters");
+      const type = url.searchParams.get("type");
+      let items: CatalogItem[];
+      try {
+        items = await reborn.search(q, type === "movie" || type === "series" ? type : null);
+      } catch (e) {
+        console.warn("Reborn search failed:", (e as Error).message);
+        throw new HttpError(502, "reborn", "Reborn's catalog did not answer; try again later");
+      }
+      items = items.filter((i) => i.tmdb_id !== null);
+      remember(items);
+      return send(res, 200, { items });
+    }
     if (path === "/api/reports" && m === "GET") {
       const me = req.headers.authorization ? collaborator(req) : undefined;
       const type = url.searchParams.get("type");
@@ -734,21 +773,42 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const ip = ipOf(req);
       if (!reportsLimit.hit(ip)) throw new HttpError(429, "rate_limited", "daily limit reached; try again tomorrow");
       const b = await readJson(req);
-      const kind = parseKind(b.type);
-      const num = (v: unknown) => (v === undefined || v === null || v === "" ? null : Number(v));
-      const target: Target = { kind, tmdbId: Number(b.tmdb_id), season: num(b.season), episode: num(b.episode) };
-      checkTarget(target);
       if (!REPORT_REASONS.includes(b.reason as ReportReason)) throw new HttpError(400, "invalid", "unknown reason");
       const reason = b.reason as ReportReason;
-      if ((await rebornHasAny(target)) === false) throw new HttpError(409, "not_in_reborn", "Reborn does not have it; ask for it instead");
+      // a version picked from Reborn's catalog (`release_id`), a title by its
+      // TMDB id, or nothing (`untitled`: not in the catalog, or something else)
+      if (b.untitled === true) {
+        const r = store.report({ target: null, reason, subject: b.subject, detail: b.detail, nick: b.nick }, { title: null, year: null, poster_path: null }, true);
+        return send(res, 201, { report: reportView(r.report), created: true, counted: true });
+      }
+      let target: Target;
+      let picked: CatalogItem | null = null;
+      if (b.release_id !== undefined && b.release_id !== null) {
+        const s = seen.get(String(b.release_id));
+        if (!s || Date.now() - s.at > SEEN_TTL_MS) throw new HttpError(400, "search_again", "search for it again in the catalog");
+        picked = s.item;
+        target = { kind: picked.kind, tmdbId: picked.tmdb_id!, season: picked.season, episode: picked.episode };
+        checkTarget(target);
+      } else {
+        const num = (v: unknown) => (v === undefined || v === null || v === "" ? null : Number(v));
+        target = { kind: parseKind(b.type), tmdbId: Number(b.tmdb_id), season: num(b.season), episode: num(b.episode) };
+        checkTarget(target);
+        if ((await rebornHasAny(target)) === false) throw new HttpError(409, "not_in_reborn", "Reborn does not have it; ask for it instead");
+      }
+      const kind = target.kind;
       const known =
-        store.findActiveReport(target, reason) ??
+        store.findActiveReport(target, reason, picked?.id ?? null) ??
         store.findRequest(target) ??
         store.findRequest({ ...target, episode: null }) ??
         store.findRequest({ ...target, season: null, episode: null });
-      const info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, target.tmdbId);
-      const vote = firstVote(ip, `report:${kind}:${target.tmdbId}:${target.season ?? -1}:${target.episode ?? -1}:${reason}`);
-      const r = store.report({ target, reason, release: b.release, detail: b.detail, nick: b.nick }, info, vote);
+      let info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, target.tmdbId);
+      if (!info.title && picked?.show) info = { ...info, title: picked.show, year: info.year ?? picked.year };
+      const vote = firstVote(ip, `report:${kind}:${target.tmdbId}:${target.season ?? -1}:${target.episode ?? -1}:${reason}:${picked?.id ?? ""}`);
+      const r = store.report(
+        { target, reason, release: picked ? picked.name : b.release, releaseId: picked?.id ?? null, detail: b.detail, nick: b.nick },
+        info,
+        vote,
+      );
       return send(res, r.created ? 201 : 200, { report: reportView(r.report), created: r.created, counted: r.counted });
     }
     const reportVote = path.match(/^\/api\/reports\/(\d+)\/vote$/);
@@ -758,7 +818,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const id = parseId(reportVote[1]);
       const cur = store.getReport(id);
       if (!cur) throw new HttpError(404, "not_found", "not found");
-      const key = `report:${cur.kind}:${cur.tmdb_id}:${cur.season ?? -1}:${cur.episode ?? -1}:${cur.reason === "other" ? `other${id}` : cur.reason}`;
+      const key = `report:${cur.kind}:${cur.tmdb_id ?? `none${id}`}:${cur.season ?? -1}:${cur.episode ?? -1}:${cur.reason === "other" ? `other${id}` : cur.reason}:${cur.release_id ?? ""}`;
       const counted = REPORT_ACTIVE.includes(cur.status) && firstVote(ip, key) && store.voteReport(id);
       return send(res, 200, { counted, report: reportView(store.getReport(id)!) });
     }

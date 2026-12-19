@@ -100,17 +100,20 @@ const MIGRATIONS = [
   // (The column's CHECK still allows it; nothing writes it any more.)
   `UPDATE requests SET status = 'pending', handled_by = NULL, handled_by_token = NULL, handled_by_worker = NULL
      WHERE status = 'approved';`,
-  // Reports: something Reborn has that does not work (does not download,
-  // wrong content, AllDebrid's advert…). Same target as a request plus a
-  // reason; «a mí también» adds to `votes` while it is still active.
+  // Reports: something that does not work (does not download, wrong
+  // content, AllDebrid's advert…), usually a version picked from Reborn's
+  // catalog (same target as a request plus `release_id`), or with no title
+  // at all (kind and tmdb_id NULL; `title` is what the reporter wrote).
+  // «A mí también» adds to `votes` while it is still active.
   `CREATE TABLE IF NOT EXISTS reports (
      id INTEGER PRIMARY KEY AUTOINCREMENT,
-     kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
-     tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+     kind TEXT CHECK (kind IS NULL OR kind IN ('movie','series')),
+     tmdb_id INTEGER CHECK (tmdb_id IS NULL OR tmdb_id > 0),
      season INTEGER NOT NULL DEFAULT -1,
      episode INTEGER NOT NULL DEFAULT -1,
      reason TEXT NOT NULL CHECK (reason IN ('unavailable','wrong','advert','audio','subtitles','quality','other')),
      release TEXT,
+     release_id TEXT,
      detail TEXT,
      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_review','resolved','dismissed')),
      votes INTEGER NOT NULL DEFAULT 1,
@@ -126,7 +129,7 @@ const MIGRATIONS = [
      updated_at INTEGER NOT NULL
    );
    CREATE INDEX IF NOT EXISTS reports_status ON reports(status, votes DESC);
-   CREATE INDEX IF NOT EXISTS reports_title ON reports(kind, tmdb_id, season, episode, reason);`,
+   CREATE INDEX IF NOT EXISTS reports_title ON reports(kind, tmdb_id, season, episode, reason, release_id);`,
 ];
 
 export type ReportReason = "unavailable" | "wrong" | "advert" | "audio" | "subtitles" | "quality" | "other";
@@ -142,13 +145,16 @@ export const MAX_DETAIL = 500;
 
 export interface ReportRow {
   id: number;
-  kind: Kind;
-  tmdb_id: number;
+  /** null: a report with no title (not in the catalog, or about something else). */
+  kind: Kind | null;
+  tmdb_id: number | null;
   season: number | null;
   episode: number | null;
   reason: ReportReason;
-  /** Which version (release name or quality), as the reporter wrote it. */
+  /** Which version: its release name in Reborn's catalog (or as the reporter wrote it). */
   release: string | null;
+  /** Reborn's id of that version, when it was picked from the catalog. */
+  release_id: string | null;
   detail: string | null;
   status: ReportStatus;
   votes: number;
@@ -166,14 +172,17 @@ export interface ReportRow {
 }
 
 export interface NewReport {
-  target: Target;
+  /** null: no title; then `subject` (optional) says what it is about and `detail` is required. */
+  target: Target | null;
+  subject?: unknown;
   reason: ReportReason;
   release?: unknown;
+  releaseId?: string | null;
   detail?: unknown;
   nick?: unknown;
 }
 
-const REPORT_SELECT = `SELECT id, kind, tmdb_id, season, episode, reason, release, detail, status, votes, nick, title, year, poster_path,
+const REPORT_SELECT = `SELECT id, kind, tmdb_id, season, episode, reason, release, release_id, detail, status, votes, nick, title, year, poster_path,
     note, handled_by, handled_by_token, handled_by_worker, created_at, updated_at FROM reports`;
 
 function toReport(r: Record<string, unknown>): ReportRow {
@@ -182,12 +191,13 @@ function toReport(r: Record<string, unknown>): ReportRow {
   const s = (k: string) => (r[k] as string | null) ?? null;
   return {
     id: Number(r.id),
-    kind: r.kind as Kind,
-    tmdb_id: Number(r.tmdb_id),
+    kind: (r.kind as Kind | null) ?? null,
+    tmdb_id: r.tmdb_id == null ? null : Number(r.tmdb_id),
     season: season === WHOLE ? null : season,
     episode: episode === WHOLE ? null : episode,
     reason: r.reason as ReportReason,
     release: s("release"),
+    release_id: s("release_id"),
     detail: s("detail"),
     status: r.status as ReportStatus,
     votes: Number(r.votes),
@@ -884,15 +894,18 @@ export class Store {
     return r ? toReport(r as Record<string, unknown>) : null;
   }
 
-  /** The active report of the same title, scope and reason («otro» never matches: each is its own). */
-  findActiveReport(t: Target, reason: ReportReason): ReportRow | null {
+  /**
+   * The active report of the same version (or title and scope, without one)
+   * and reason («otro» never matches: each is its own).
+   */
+  findActiveReport(t: Target, reason: ReportReason, releaseId: string | null = null): ReportRow | null {
     if (reason === "other") return null;
     const r = this.db
       .prepare(
-        `${REPORT_SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ? AND episode = ? AND reason = ?
+        `${REPORT_SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ? AND episode = ? AND reason = ? AND release_id IS ?
            AND status IN (${REPORT_ACTIVE.map((s) => `'${s}'`).join(",")}) ORDER BY id LIMIT 1`,
       )
-      .get(t.kind, t.tmdbId, t.season ?? WHOLE, t.episode ?? WHOLE, reason);
+      .get(t.kind, t.tmdbId, t.season ?? WHOLE, t.episode ?? WHOLE, reason, releaseId);
     return r ? toReport(r as Record<string, unknown>) : null;
   }
 
@@ -902,16 +915,19 @@ export class Store {
    * address may). A version or detail the existing report lacked is filled in.
    */
   report(n: NewReport, info: Info, vote: boolean): { report: ReportRow; created: boolean; counted: boolean } {
-    checkTarget(n.target);
+    if (n.target) checkTarget(n.target);
     if (!REPORT_REASONS.includes(n.reason)) throw new InvalidError("unknown reason");
     const release = cleanText(n.release, MAX_RELEASE);
     const detail = cleanText(n.detail, MAX_DETAIL);
-    if (n.reason === "other" && !detail) throw new InvalidError("say what is wrong");
+    if ((n.reason === "other" || !n.target) && !detail) throw new InvalidError("say what is wrong");
+    if (!n.target) info = { title: cleanText(n.subject, MAX_RELEASE), year: null, poster_path: null };
     const t = now();
     const g = n.target;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.findActiveReport(g, n.reason);
+      const releaseId = cleanText(n.releaseId, 100);
+      // a report with no title is always its own
+      const existing = g ? this.findActiveReport(g, n.reason, releaseId) : null;
       let id: number;
       let created = false;
       let counted = false;
@@ -933,10 +949,10 @@ export class Store {
         if (active >= MAX_ACTIVE_REPORTS) throw new InvalidError("too many reports waiting; try again later");
         const r = this.db
           .prepare(
-            `INSERT INTO reports (kind, tmdb_id, season, episode, reason, release, detail, nick, title, year, poster_path, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO reports (kind, tmdb_id, season, episode, reason, release, release_id, detail, nick, title, year, poster_path, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(g.kind, g.tmdbId, g.season ?? WHOLE, g.episode ?? WHOLE, n.reason, release, detail, cleanText(n.nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
+          .run(g?.kind ?? null, g?.tmdbId ?? null, g?.season ?? WHOLE, g?.episode ?? WHOLE, n.reason, release, releaseId, detail, cleanText(n.nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
         id = Number(r.lastInsertRowid);
         created = counted = true;
       }
@@ -1004,8 +1020,8 @@ export class Store {
     const cur = this.getReport(id);
     if (!cur) throw new NotFoundError();
     if (!by.admin && reportTakenByOther(cur, by)) throw new TakenError();
-    if (REPORT_ACTIVE.includes(status) && !REPORT_ACTIVE.includes(cur.status)) {
-      const twin = this.findActiveReport({ kind: cur.kind, tmdbId: cur.tmdb_id, season: cur.season, episode: cur.episode }, cur.reason);
+    if (REPORT_ACTIVE.includes(status) && !REPORT_ACTIVE.includes(cur.status) && cur.kind && cur.tmdb_id) {
+      const twin = this.findActiveReport({ kind: cur.kind, tmdbId: cur.tmdb_id, season: cur.season, episode: cur.episode }, cur.reason, cur.release_id);
       if (twin && twin.id !== id) throw new InvalidError("there is another active report like this one");
     }
     const reset = status === "open";

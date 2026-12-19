@@ -173,7 +173,7 @@ async function loadReports(more = false) {
                 "div",
                 { class: "body" },
                 el("div", { class: "t" }, titleOf(x)),
-                el("div", { class: "small" }, el("strong", {}, reasonText(x.reason)), el("span", { class: "muted" }, ` · ${what(x)} · TMDB ${x.tmdb_id} · `), tmdbLink(x)),
+                el("div", { class: "small" }, el("strong", {}, reasonText(x.reason)), el("span", { class: "muted" }, ` · ${what(x)}${x.tmdb_id ? ` · TMDB ${x.tmdb_id} · ` : ""}`), tmdbLink(x)),
                 x.release ? el("div", { class: "release muted" }, x.release) : null,
                 x.detail ? el("div", { class: "detail small" }, x.detail) : null,
                 x.note ? el("div", { class: "small" }, el("span", { class: "muted" }, "Respuesta: "), x.note) : null,

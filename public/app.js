@@ -871,10 +871,7 @@ call("GET", "/api/info")
     $("search-box").classList.toggle("hidden", !i.search);
     $("link-form").classList.toggle("hidden", i.search);
   })
-  .catch(() => {
-    $("link-form").classList.remove("hidden");
-    $("r-link-form").classList.remove("hidden");
-  });
+  .catch(() => $("link-form").classList.remove("hidden"));
 checkToken().then(() => {
   loadList();
   if (location.hash === "#reportes") showView("reports");

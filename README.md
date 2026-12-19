@@ -33,18 +33,21 @@ subidores entren con su token de Reborn desde la app. Se despliega aparte (pensa
   las temporadas o series importadas antes se convierten en sus capítulos
   (conservando quién las tenía) y lo que ya no falta se cierra. Lo pedido en
   la web no se toca.
-- **Reportes** (pestaña «Reportes», `/#reportes`): para lo que **ya está en
-  Reborn** y falla. Cualquiera busca el título (película, serie, temporada o
-  capítulo; si Reborn no tiene nada de eso no deja reportarlo), elige el
-  motivo (no descarga o está incompleto, contenido equivocado, anuncio de
-  AllDebrid, audio o idioma, subtítulos, mala calidad o archivo corrupto,
-  otro), y opcionalmente la versión afectada y qué pasa exactamente. El mismo
-  título, alcance y motivo suma «a mí también» al reporte activo en vez de
-  crear otro («Otro» siempre es uno nuevo). Colaboradores y subidores (también
-  desde la app) lo pasan a «En revisión» (es suyo hasta que lo suelten),
-  «Resuelto» o «Descartado», con una respuesta opcional que queda a la vista.
-  API: `GET/POST /api/reports`, `POST /api/reports/:id/vote`,
-  `POST /api/reports/:id/status`.
+- **Reportes** (pestaña «Reportes», `/#reportes`): para lo que falla. Cualquiera
+  busca en el **catálogo de Reborn** (su API Newznab, `t=search`) y elige la
+  versión exacta (película, capítulo o pack de temporada); la web toma de su
+  propia búsqueda el título, la temporada, el capítulo y el nombre de la
+  versión, no del navegador. Después elige el motivo (no descarga o está
+  incompleto, contenido equivocado, anuncio de AllDebrid, audio o idioma,
+  subtítulos, mala calidad o archivo corrupto, otro) y cuenta qué pasa. La
+  misma versión y motivo suma «a mí también» al reporte activo en vez de crear
+  otro («Otro» siempre es uno nuevo). Lo que no está en el catálogo, o no es de
+  un título, se reporta **sin título**, con un asunto opcional y la
+  descripción obligatoria. Colaboradores y subidores (también desde la app) lo
+  pasan a «En revisión» (es suyo hasta que lo suelten), «Resuelto» o
+  «Descartado», con una respuesta opcional que queda a la vista.
+  API: `GET /api/catalog?q=`, `GET/POST /api/reports`,
+  `POST /api/reports/:id/vote`, `POST /api/reports/:id/status`.
 - **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Crea y
   revoca los tokens de los colaboradores y puede hacer lo mismo que ellos con
   las peticiones y los reportes, además de borrarlos.
