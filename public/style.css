@@ -139,3 +139,17 @@ label.inline input, .tick input { width: 16px; height: 16px; margin: 0; accent-c
 .list.eps .t { font-weight: 500; font-size: 14px; }
 .bar { position: sticky; bottom: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 18px; background: var(--surface-2); border-top: 1px solid var(--line); }
 @media (max-width: 600px) { .sheet { flex-direction: column; } .sheet-poster { width: 120px; } }
+nav.views { margin-bottom: 16px; }
+nav.views button { height: 34px; padding: 0 18px; font-size: 15px; }
+textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--fg); font: inherit; resize: vertical; }
+textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.list.reports li { align-items: flex-start; }
+.list.reports .poster.small { width: 52px; }
+.list.reports .body > * + * { margin-top: 3px; }
+.list.reports .detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+.list.reports .release { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.list.reports .side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.list.reports .decide { display: flex; flex-wrap: wrap; gap: 4px; }
+.release { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.suggest.catalog li { align-items: flex-start; }
+.suggest.catalog .rel { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }

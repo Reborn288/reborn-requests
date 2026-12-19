@@ -158,6 +158,32 @@ export class Reborn {
     });
   }
 
+  /**
+   * Searches Reborn's catalog by title (`t=search`): each version it has, at
+   * most `limit`, optionally only films or only series. With a season (and
+   * an episode) it asks for that part of the series (`t=tvsearch`). Reborn
+   * matches the title only, so quality or year are not part of `q`.
+   * Cached 10 min.
+   */
+  search(
+    q: string,
+    kind: "movie" | "series" | null,
+    limit = PAGE,
+    season: number | null = null,
+    episode: number | null = null,
+  ): Promise<CatalogItem[]> {
+    const key = `q:${kind ?? ""}:${limit}:${season ?? ""}:${episode ?? ""}:${q.toLowerCase()}`;
+    return this.cached(key, async () => {
+      const params: Record<string, string> =
+        season === null
+          ? { t: "search", q, limit: String(Math.min(limit, PAGE)) }
+          : { t: "tvsearch", q, season: String(season), limit: String(Math.min(limit, PAGE)) };
+      if (season !== null && episode !== null) params.ep = String(episode);
+      if (kind && season === null) params.cat = kind === "movie" ? "2000" : "5000";
+      return parseCatalogItems(await this.get(params));
+    });
+  }
+
   /** Every season and episode Reborn has of a series. */
   series(id: number): Promise<SeriesHave> {
     return this.cached(`s:${id}`, async () => {
@@ -174,6 +200,68 @@ export class Reborn {
       return have;
     });
   }
+}
+
+/** One version in Reborn's catalog, as its Newznab search gives it. */
+export interface CatalogItem {
+  /** Reborn's id of the version (Newznab `guid`). */
+  id: string;
+  /** Release name. */
+  name: string;
+  kind: "movie" | "series";
+  tmdb_id: number | null;
+  season: number | null;
+  /** null with a season: the whole season. */
+  episode: number | null;
+  /** The series' or film's title, when Reborn knows it. */
+  show: string | null;
+  year: number | null;
+  size: number;
+  resolution: string | null;
+  language: string | null;
+}
+
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+export function unescapeXml(s: string): string {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+    if (e[0] === "#") {
+      const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    }
+    return ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+
+export function parseCatalogItems(xml: string): CatalogItem[] {
+  total(xml); // a valid answer
+  const out: CatalogItem[] = [];
+  for (const it of xml.split("<item>").slice(1)) {
+    const attr = (n: string) => {
+      const m = it.match(new RegExp(`name="${n}" value="([^"]*)"`));
+      return m ? unescapeXml(m[1]!) : null;
+    };
+    const id = it.match(/<guid[^>]*>([^<]+)<\/guid>/)?.[1];
+    const name = it.match(/<title>([^<]*)<\/title>/)?.[1];
+    const cat = attr("category");
+    if (!id || !name || !cat) continue;
+    const num = (v: string | null) => (v === null || !/^\d+$/.test(v) ? null : Number(v));
+    const season = num(attr("season")?.replace(/^S/i, "") ?? null);
+    const kind = cat.startsWith("5") || season !== null ? "series" : "movie";
+    out.push({
+      id: unescapeXml(id).slice(0, 100),
+      name: unescapeXml(name).slice(0, 300),
+      kind,
+      tmdb_id: num(attr("tmdbid")),
+      season: kind === "series" ? season : null,
+      episode: kind === "series" && season !== null ? num(attr("episode")?.replace(/^E/i, "") ?? null) : null,
+      show: attr("tvtitle"),
+      year: num(attr("year")),
+      size: num(attr("size")) ?? 0,
+      resolution: attr("resolution"),
+      language: attr("language"),
+    });
+  }
+  return out;
 }
 
 function parseSeriesItems(xml: string, have: SeriesHave, onlySeason?: number): number {
