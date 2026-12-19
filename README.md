@@ -17,7 +17,7 @@ subidores entren con su token de Reborn desde la app. Se despliega aparte (pensa
   una nota opcional. Queda a la vista quién lo decidió.
 - **Subidores**: desde la app de Reborn, con el token de su worker (solo los
   que tienen nick). Ven las peticiones, se quedan una («En curso», nadie más
-  la puede tocar salvo el admin), la sueltan o la dan por hecha. Al terminar
+  la puede tocar salvo el admin), la sueltan (vuelve a «Pendiente») o la dan por hecha. Al terminar
   una subida la app lo avisa (`POST /api/uploads`): la película o los
   episodios exactos se cierran; una temporada o serie, solo cuando Reborn
   la tiene completa, y si no pasa a «En curso» de quien subió.

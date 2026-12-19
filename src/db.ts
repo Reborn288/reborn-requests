@@ -95,6 +95,10 @@ const MIGRATIONS = [
      json TEXT NOT NULL,
      fetched_at INTEGER NOT NULL
    );`,
+  // Letting a request go puts it back to pending: those an uploader let go
+  // before (left «approved» in their name) are pending again.
+  `UPDATE requests SET status = 'pending', handled_by = NULL, handled_by_token = NULL, handled_by_worker = NULL
+     WHERE status = 'approved' AND handled_by_worker IS NOT NULL;`,
 ];
 
 export const now = () => Math.floor(Date.now() / 1000);

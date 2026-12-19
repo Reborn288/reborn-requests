@@ -776,8 +776,15 @@ describe("uploaders with their Reborn worker token", () => {
     assert.equal((await req(e.base, "GET", "/api/requests?tmdb=abc")).status, 400);
     assert.equal((await req(e.base, "GET", "/api/requests?q=2049")).body.items[0].id, film);
 
-    // Ana lets it go; Luis uploads the film: closed as his
+    // Ana lets it go (as apps before 0.1.45 do, with «approved»): back to pending, nobody's
     assert.equal((await set(ANA, film, "approved")).status, 204);
+    assert.equal(status(film).status, "pending");
+    assert.equal(status(film).handled_by, null);
+    // taking and letting go with «pending» does the same
+    assert.equal((await set(ANA, film, "in_progress")).status, 204);
+    assert.equal((await set(ANA, film, "pending")).status, 204);
+    assert.equal(status(film).status, "pending");
+    // Luis uploads the film: closed as his
     const up = (auth: string, body: object) => req(e.base, "POST", "/api/uploads", { auth, body });
     assert.deepEqual((await up(LUIS, { type: "movie", tmdb_id: 335984 })).body, { closed: [film], taken: [] });
     assert.equal(status(film).status, "done");
@@ -840,6 +847,20 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
     s.setStatus(r.id, "in_progress", undefined, { label: "Luis", token: 1 });
     assert.equal(s.getRequest(r.id)!.status, "in_progress");
     s.close();
+    // one an uploader let go («approved» in their name) is pending again once migrated
+    const db = new DatabaseSync(path);
+    db.exec(`UPDATE requests SET status = 'approved', handled_by = 'ana', handled_by_worker = 'w-ana';
+      INSERT INTO requests (kind, tmdb_id, status, votes, title, handled_by, handled_by_token, created_at, updated_at)
+        VALUES ('movie', 79, 'approved', 1, 'Aceptada por Luis', 'Luis', 1, 1, 1);
+      PRAGMA user_version = 4;`);
+    db.close();
+    const again = new Store(path);
+    const let_go = again.getRequest(r.id)!;
+    assert.equal(let_go.status, "pending");
+    assert.equal(let_go.handled_by, null);
+    assert.equal(let_go.handled_by_worker, null);
+    assert.equal(again.findRequest({ kind: "movie", tmdbId: 79, season: null, episode: null })!.status, "approved", "a collaborator's «Aceptada» stays");
+    again.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -285,7 +285,7 @@ const DECISIONS = [
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
-const UPLOADER_ALLOWED = new Set(["in_progress", "approved", "done"]);
+const UPLOADER_ALLOWED = new Set(["in_progress", "pending", "done"]);
 const OPEN_STATUSES = new Set(["pending", "approved", "in_progress"]);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const seasonName = (s) => (s === 0 ? "Especiales" : `Temporada ${s}`);
@@ -587,7 +587,7 @@ function renderBar() {
   bar.replaceChildren(
     el("span", { class: "grow-text" }, plural(ids.length, "seleccionada", "seleccionadas")),
     ...allowed.map(([s, label, cls]) => {
-      const text = me.uploader && s === "approved" ? "Soltar" : label;
+      const text = s === "pending" && rows.every((r) => r.status === "in_progress") ? "Soltar" : label;
       const b = el("button", { type: "button", class: cls }, text);
       b.addEventListener("click", () => decideMany(ids, s, b));
       return b;
