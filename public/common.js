@@ -91,3 +91,40 @@ export function notice(box, text, ok) {
 export function date(ts) {
   return new Date(ts * 1000).toLocaleDateString("es-ES", { day: "numeric", month: "short", year: "numeric" });
 }
+
+// ───── reports ─────
+
+/** Why something is reported: [key, text]. */
+export const REASONS = [
+  ["unavailable", "No descarga o está incompleto"],
+  ["wrong", "Contenido equivocado"],
+  ["advert", "Anuncio de AllDebrid"],
+  ["audio", "Audio o idioma incorrecto"],
+  ["subtitles", "Subtítulos"],
+  ["quality", "Mala calidad o archivo corrupto"],
+  ["other", "Otro"],
+];
+export const reasonText = (r) => REASONS.find(([k]) => k === r)?.[1] ?? r;
+
+export const REPORT_STATUS = {
+  open: ["Abierto", "warn"],
+  in_review: ["En revisión", "accent"],
+  resolved: ["Resuelto", "good"],
+  dismissed: ["Descartado", "bad"],
+};
+
+export function reportStatusChip(s) {
+  const [t, tone] = REPORT_STATUS[s] ?? [s, ""];
+  return chip(t, tone);
+}
+
+/** Who reported it and who handled it, as short lines. */
+export function reportWho(x) {
+  return [
+    x.nick ? `reportado por ${x.nick}` : null,
+    x.handled_by && x.status !== "open"
+      ? `${{ in_review: "en revisión por", resolved: "resuelto por", dismissed: "descartado por" }[x.status] ?? x.status} ${x.handled_by}`
+      : null,
+    date(x.created_at),
+  ].filter(Boolean);
+}

@@ -33,9 +33,21 @@ subidores entren con su token de Reborn desde la app. Se despliega aparte (pensa
   las temporadas o series importadas antes se convierten en sus capítulos
   (conservando quién las tenía) y lo que ya no falta se cierra. Lo pedido en
   la web no se toca.
+- **Reportes** (pestaña «Reportes», `/#reportes`): para lo que **ya está en
+  Reborn** y falla. Cualquiera busca el título (película, serie, temporada o
+  capítulo; si Reborn no tiene nada de eso no deja reportarlo), elige el
+  motivo (no descarga o está incompleto, contenido equivocado, anuncio de
+  AllDebrid, audio o idioma, subtítulos, mala calidad o archivo corrupto,
+  otro), y opcionalmente la versión afectada y qué pasa exactamente. El mismo
+  título, alcance y motivo suma «a mí también» al reporte activo en vez de
+  crear otro («Otro» siempre es uno nuevo). Colaboradores y subidores (también
+  desde la app) lo pasan a «En revisión» (es suyo hasta que lo suelten),
+  «Resuelto» o «Descartado», con una respuesta opcional que queda a la vista.
+  API: `GET/POST /api/reports`, `POST /api/reports/:id/vote`,
+  `POST /api/reports/:id/status`.
 - **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Crea y
   revoca los tokens de los colaboradores y puede hacer lo mismo que ellos con
-  las peticiones, además de borrarlas.
+  las peticiones y los reportes, además de borrarlos.
 
 Pedir algo no crea nada en el coordinador. Cada `SWEEP_MINUTES` la web
 revisa las «En curso» contra Reborn y cierra las que ya tiene.
@@ -70,7 +82,8 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 
 - Cada dirección puede hacer 10 peticiones o votos al día y 60 búsquedas por
   minuto (con caché de 10 min). Solo cuenta un voto por dirección, título y
-  día. Hay un máximo de 2000 peticiones pendientes. Estos contadores viven
+  día. Hay un máximo de 2000 peticiones pendientes. Aparte, 10 reportes o
+  «a mí también» al día por dirección y un máximo de 2000 reportes activos. Estos contadores viven
   solo en memoria: **no se guarda ninguna IP**.
 - Los tokens son aleatorios de 256 bits; en la base solo se guarda su
   SHA-256 y se muestran una única vez al crearlos.

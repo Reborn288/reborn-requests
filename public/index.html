@@ -16,6 +16,12 @@
         <button id="logout" class="secondary hidden" type="button">Salir</button>
       </header>
 
+      <nav class="seg views" role="tablist" aria-label="Sección">
+        <button type="button" role="tab" data-view="requests" aria-pressed="true" aria-selected="true">Peticiones</button>
+        <button type="button" role="tab" data-view="reports" aria-pressed="false" aria-selected="false">Reportes</button>
+      </nav>
+
+      <section id="view-requests">
       <div class="card">
         <h1>Pide una película o serie</h1>
         <p class="muted small">Cualquiera puede pedir y votar. Los colaboradores revisan cada petición; pedir algo no garantiza que se consiga.</p>
@@ -93,9 +99,101 @@
         <div id="list" class="grid"></div>
         <button id="list-more" type="button" class="outline mt hidden">Mostrar más</button>
       </div>
+      </section>
+
+      <section id="view-reports" class="hidden">
+      <div class="card">
+        <h1>Reporta un problema</h1>
+        <p class="muted small">¿Algo que ya está en Reborn no funciona? Búscalo, di qué le pasa y lo revisamos. Si es lo mismo que ya ha reportado otra persona, tu reporte suma a ese.</p>
+        <div class="row spaced">
+          <div class="seg" role="group" aria-label="Tipo">
+            <button type="button" data-rkind="movie" aria-pressed="true">Películas</button>
+            <button type="button" data-rkind="series" aria-pressed="false">Series</button>
+          </div>
+        </div>
+        <div id="r-search-box" class="ac hidden">
+          <input id="rq" maxlength="100" placeholder="Escribe un título que esté en Reborn" aria-label="Buscar por título" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
+          <ul id="r-suggest" class="suggest hidden" role="listbox"></ul>
+        </div>
+        <form id="r-link-form" class="hidden">
+          <p class="muted small">Pega el enlace de la película o serie en TMDB (themoviedb.org) o su número.</p>
+          <input id="r-link" maxlength="200" placeholder="https://www.themoviedb.org/movie/78" aria-label="Enlace o id de TMDB" />
+          <div id="r-manual-series" class="row mt hidden">
+            <div class="narrow">
+              <label for="r-m-season">Temporada (vacío = toda la serie)</label>
+              <input id="r-m-season" inputmode="numeric" maxlength="3" />
+            </div>
+            <div class="narrow">
+              <label for="r-m-episode">Capítulo (vacío = toda la temporada)</label>
+              <input id="r-m-episode" inputmode="numeric" maxlength="4" />
+            </div>
+          </div>
+          <button type="button" id="r-link-go" class="mt">Elegir</button>
+        </form>
+
+        <div id="r-pick" class="pick hidden">
+          <div id="r-pick-poster"></div>
+          <div class="pick-body">
+            <div class="row"><div id="r-pick-title" class="t grow"></div><button id="r-pick-close" type="button" class="secondary" aria-label="Cerrar">✕</button></div>
+            <div id="r-pick-status"></div>
+            <div id="r-pick-series" class="row hidden">
+              <div class="narrow">
+                <label for="r-season-sel">Qué falla</label>
+                <select id="r-season-sel"></select>
+              </div>
+              <div id="r-episode-box" class="narrow hidden">
+                <label for="r-episode-sel">Capítulo</label>
+                <select id="r-episode-sel"></select>
+              </div>
+            </div>
+            <div class="narrow">
+              <label for="r-reason">Motivo</label>
+              <select id="r-reason"></select>
+            </div>
+            <div>
+              <label for="r-release">Versión afectada (opcional: nombre del archivo o calidad, p. ej. 1080p)</label>
+              <input id="r-release" maxlength="200" autocomplete="off" />
+            </div>
+            <div>
+              <label for="r-detail">Qué pasa exactamente <span id="r-detail-req">(opcional)</span></label>
+              <textarea id="r-detail" maxlength="500" rows="3"></textarea>
+            </div>
+            <button id="r-send" type="button">Enviar reporte</button>
+          </div>
+        </div>
+
+        <div class="mt">
+          <label for="r-nick">Tu nombre o apodo (opcional, se muestra en la lista)</label>
+          <input id="r-nick" maxlength="32" autocomplete="nickname" />
+        </div>
+        <div id="r-msg"></div>
+      </div>
+
+      <div class="card">
+        <div class="row head-row">
+          <h2>Reportes <span id="r-count" class="muted small"></span></h2>
+          <div class="seg" role="group" aria-label="Tipo">
+            <button type="button" data-r-type="" aria-pressed="true">Todo</button>
+            <button type="button" data-r-type="movie" aria-pressed="false">Películas</button>
+            <button type="button" data-r-type="series" aria-pressed="false">Series</button>
+          </div>
+          <div class="seg" role="group" aria-label="Lista">
+            <button type="button" data-r-list="active" aria-pressed="true">Activos</button>
+            <button type="button" data-r-list="resolved" aria-pressed="false">Resueltos</button>
+            <button type="button" data-r-list="dismissed" aria-pressed="false">Descartados</button>
+          </div>
+        </div>
+        <div class="row mt">
+          <input id="r-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título o versión..." aria-label="Filtrar reportes" />
+        </div>
+        <div id="r-list-msg"></div>
+        <ul id="r-list" class="list reports"></ul>
+        <button id="r-more" type="button" class="outline mt hidden">Mostrar más</button>
+      </div>
+      </section>
 
       <details id="collab" class="card">
-        <summary class="muted small">¿Eres colaborador o subidor? Entra con tu token para gestionar peticiones</summary>
+        <summary class="muted small">¿Eres colaborador o subidor? Entra con tu token para gestionar peticiones y reportes</summary>
         <form id="login-form" class="row mt">
           <input id="token" class="grow" type="password" autocomplete="off" placeholder="rq_… o wkr_…" aria-label="Token de colaborador o subidor" required />
           <button type="submit">Entrar</button>

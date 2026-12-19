@@ -43,6 +43,22 @@
         </div>
 
         <div class="card">
+          <div class="row head-row">
+            <h2>Reportes</h2>
+            <div class="seg" role="group" aria-label="Estado del reporte">
+              <button type="button" data-rstatus="active" aria-pressed="true">Activos</button>
+              <button type="button" data-rstatus="resolved" aria-pressed="false">Resueltos</button>
+              <button type="button" data-rstatus="dismissed" aria-pressed="false">Descartados</button>
+              <button type="button" data-rstatus="all" aria-pressed="false">Todos</button>
+            </div>
+          </div>
+          <p class="muted small">Problemas con lo que ya está en Reborn. Colaboradores y subidores los revisan desde la página pública; aquí además puedes borrar los que sean basura.</p>
+          <div id="r-msg"></div>
+          <ul id="reports" class="list reports"></ul>
+          <button id="reports-more" type="button" class="outline mt hidden">Mostrar más</button>
+        </div>
+
+        <div class="card">
           <h2>Tokens de colaboradores</h2>
           <p class="muted small">Cada colaborador entra en la página pública con su token para aceptar, rechazar o marcar como hechas las peticiones.</p>
           <form id="token-form" class="row">

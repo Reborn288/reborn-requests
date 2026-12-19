@@ -100,7 +100,117 @@ const MIGRATIONS = [
   // (The column's CHECK still allows it; nothing writes it any more.)
   `UPDATE requests SET status = 'pending', handled_by = NULL, handled_by_token = NULL, handled_by_worker = NULL
      WHERE status = 'approved';`,
+  // Reports: something Reborn has that does not work (does not download,
+  // wrong content, AllDebrid's advert…). Same target as a request plus a
+  // reason; «a mí también» adds to `votes` while it is still active.
+  `CREATE TABLE IF NOT EXISTS reports (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+     tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+     season INTEGER NOT NULL DEFAULT -1,
+     episode INTEGER NOT NULL DEFAULT -1,
+     reason TEXT NOT NULL CHECK (reason IN ('unavailable','wrong','advert','audio','subtitles','quality','other')),
+     release TEXT,
+     detail TEXT,
+     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_review','resolved','dismissed')),
+     votes INTEGER NOT NULL DEFAULT 1,
+     nick TEXT,
+     title TEXT,
+     year INTEGER,
+     poster_path TEXT,
+     note TEXT,
+     handled_by TEXT,
+     handled_by_token INTEGER REFERENCES tokens(id) ON DELETE SET NULL,
+     handled_by_worker TEXT,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   );
+   CREATE INDEX IF NOT EXISTS reports_status ON reports(status, votes DESC);
+   CREATE INDEX IF NOT EXISTS reports_title ON reports(kind, tmdb_id, season, episode, reason);`,
 ];
+
+export type ReportReason = "unavailable" | "wrong" | "advert" | "audio" | "subtitles" | "quality" | "other";
+export const REPORT_REASONS: readonly ReportReason[] = ["unavailable", "wrong", "advert", "audio", "subtitles", "quality", "other"];
+export type ReportStatus = "open" | "in_review" | "resolved" | "dismissed";
+export const REPORT_STATUSES: readonly ReportStatus[] = ["open", "in_review", "resolved", "dismissed"];
+/** Still to be looked at: anyone may add «a mí también». */
+export const REPORT_ACTIVE: readonly ReportStatus[] = ["open", "in_review"];
+/** Active reports from the public; past it new ones are refused. */
+export const MAX_ACTIVE_REPORTS = 2000;
+export const MAX_RELEASE = 200;
+export const MAX_DETAIL = 500;
+
+export interface ReportRow {
+  id: number;
+  kind: Kind;
+  tmdb_id: number;
+  season: number | null;
+  episode: number | null;
+  reason: ReportReason;
+  /** Which version (release name or quality), as the reporter wrote it. */
+  release: string | null;
+  detail: string | null;
+  status: ReportStatus;
+  votes: number;
+  nick: string | null;
+  title: string | null;
+  year: number | null;
+  poster_path: string | null;
+  /** What the collaborator who handled it says. */
+  note: string | null;
+  handled_by: string | null;
+  handled_by_token: number | null;
+  handled_by_worker: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NewReport {
+  target: Target;
+  reason: ReportReason;
+  release?: unknown;
+  detail?: unknown;
+  nick?: unknown;
+}
+
+const REPORT_SELECT = `SELECT id, kind, tmdb_id, season, episode, reason, release, detail, status, votes, nick, title, year, poster_path,
+    note, handled_by, handled_by_token, handled_by_worker, created_at, updated_at FROM reports`;
+
+function toReport(r: Record<string, unknown>): ReportRow {
+  const season = Number(r.season);
+  const episode = Number(r.episode);
+  const s = (k: string) => (r[k] as string | null) ?? null;
+  return {
+    id: Number(r.id),
+    kind: r.kind as Kind,
+    tmdb_id: Number(r.tmdb_id),
+    season: season === WHOLE ? null : season,
+    episode: episode === WHOLE ? null : episode,
+    reason: r.reason as ReportReason,
+    release: s("release"),
+    detail: s("detail"),
+    status: r.status as ReportStatus,
+    votes: Number(r.votes),
+    nick: s("nick"),
+    title: s("title"),
+    year: r.year == null ? null : Number(r.year),
+    poster_path: s("poster_path"),
+    note: s("note"),
+    handled_by: s("handled_by"),
+    handled_by_token: r.handled_by_token == null ? null : Number(r.handled_by_token),
+    handled_by_worker: s("handled_by_worker"),
+    created_at: Number(r.created_at),
+    updated_at: Number(r.updated_at),
+  };
+}
+
+/** True when the report is «En revisión» with someone other than `by`. */
+export function reportTakenByOther(r: ReportRow, by: Who): boolean {
+  if (r.status !== "in_review") return false;
+  if (r.handled_by_worker) return r.handled_by_worker !== (by.worker ?? null);
+  if (r.handled_by_token !== null) return r.handled_by_token !== by.token;
+  return false;
+}
 
 export const now = () => Math.floor(Date.now() / 1000);
 export const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
@@ -765,6 +875,158 @@ export class Store {
       throw e;
     }
     return out;
+  }
+
+  // ───────── reports ─────────
+
+  getReport(id: number): ReportRow | null {
+    const r = this.db.prepare(`${REPORT_SELECT} WHERE id = ?`).get(id);
+    return r ? toReport(r as Record<string, unknown>) : null;
+  }
+
+  /** The active report of the same title, scope and reason («otro» never matches: each is its own). */
+  findActiveReport(t: Target, reason: ReportReason): ReportRow | null {
+    if (reason === "other") return null;
+    const r = this.db
+      .prepare(
+        `${REPORT_SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ? AND episode = ? AND reason = ?
+           AND status IN (${REPORT_ACTIVE.map((s) => `'${s}'`).join(",")}) ORDER BY id LIMIT 1`,
+      )
+      .get(t.kind, t.tmdbId, t.season ?? WHOLE, t.episode ?? WHOLE, reason);
+    return r ? toReport(r as Record<string, unknown>) : null;
+  }
+
+  /**
+   * Reports a problem, or adds «a mí también» to the active report of the
+   * same title, scope and reason when `vote` (the caller decides whether this
+   * address may). A version or detail the existing report lacked is filled in.
+   */
+  report(n: NewReport, info: Info, vote: boolean): { report: ReportRow; created: boolean; counted: boolean } {
+    checkTarget(n.target);
+    if (!REPORT_REASONS.includes(n.reason)) throw new InvalidError("unknown reason");
+    const release = cleanText(n.release, MAX_RELEASE);
+    const detail = cleanText(n.detail, MAX_DETAIL);
+    if (n.reason === "other" && !detail) throw new InvalidError("say what is wrong");
+    const t = now();
+    const g = n.target;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.findActiveReport(g, n.reason);
+      let id: number;
+      let created = false;
+      let counted = false;
+      if (existing) {
+        id = existing.id;
+        if (vote) {
+          this.db
+            .prepare(
+              `UPDATE reports SET votes = votes + 1, updated_at = ?, release = COALESCE(release, ?), detail = COALESCE(detail, ?),
+                 title = COALESCE(title, ?), year = COALESCE(year, ?), poster_path = COALESCE(poster_path, ?) WHERE id = ?`,
+            )
+            .run(t, release, detail, info.title, info.year, info.poster_path, id);
+          counted = true;
+        }
+      } else {
+        const active = Number(
+          (this.db.prepare(`SELECT COUNT(*) AS n FROM reports WHERE status IN (${REPORT_ACTIVE.map((s) => `'${s}'`).join(",")})`).get() as { n: number }).n,
+        );
+        if (active >= MAX_ACTIVE_REPORTS) throw new InvalidError("too many reports waiting; try again later");
+        const r = this.db
+          .prepare(
+            `INSERT INTO reports (kind, tmdb_id, season, episode, reason, release, detail, nick, title, year, poster_path, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(g.kind, g.tmdbId, g.season ?? WHOLE, g.episode ?? WHOLE, n.reason, release, detail, cleanText(n.nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
+        id = Number(r.lastInsertRowid);
+        created = counted = true;
+      }
+      this.db.exec("COMMIT");
+      return { report: this.getReport(id)!, created, counted };
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** «A mí también» on an active report; false when it is closed. */
+  voteReport(id: number): boolean {
+    const act = REPORT_ACTIVE.map((s) => `'${s}'`).join(",");
+    const r = this.db.prepare(`UPDATE reports SET votes = votes + 1, updated_at = ? WHERE id = ? AND status IN (${act})`).run(now(), id);
+    if (Number(r.changes) > 0) return true;
+    if (!this.getReport(id)) throw new NotFoundError();
+    return false;
+  }
+
+  /**
+   * Reports in the given statuses: active ones most voted first, closed ones
+   * last closed first; optionally only one kind, a title containing `q` or
+   * one TMDB title.
+   */
+  listReports(f: { statuses: ReportStatus[]; kind?: Kind; q?: string; tmdbId?: number; limit?: number; offset?: number }): {
+    items: ReportRow[];
+    total: number;
+  } {
+    const statuses = f.statuses.filter((s) => REPORT_STATUSES.includes(s));
+    if (statuses.length === 0) return { items: [], total: 0 };
+    const where = [`status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
+    const args: (string | number)[] = [];
+    if (f.kind) where.push(`kind = '${f.kind === "series" ? "series" : "movie"}'`);
+    if (f.tmdbId !== undefined) {
+      where.push("tmdb_id = ?");
+      args.push(f.tmdbId);
+    }
+    const q = cleanText(f.q, 100);
+    if (q) {
+      where.push("(title LIKE ? ESCAPE '\\' OR release LIKE ? ESCAPE '\\')");
+      const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      args.push(like, like);
+    }
+    const w = where.join(" AND ");
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM reports WHERE ${w}`).get(...args) as { n: number }).n);
+    const closed = statuses.every((s) => !REPORT_ACTIVE.includes(s));
+    const order = closed ? "updated_at DESC" : "status = 'in_review' DESC, votes DESC, created_at DESC";
+    const items = (
+      this.db
+        .prepare(`${REPORT_SELECT} WHERE ${w} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`)
+        .all(...args, Math.min(Math.max(f.limit ?? 50, 0), 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
+    ).map(toReport);
+    return { items, total };
+  }
+
+  /**
+   * Changes a report's status (a collaborator, an uploader or the admin). One
+   * «En revisión» with someone else can only be changed by them or the admin;
+   * back to «Abierto» it is nobody's. Reopening one when another active
+   * report of the same title, scope and reason exists is refused.
+   */
+  setReportStatus(id: number, status: ReportStatus, note: string | undefined, by: Who) {
+    if (!REPORT_STATUSES.includes(status)) throw new InvalidError("unknown status");
+    const cur = this.getReport(id);
+    if (!cur) throw new NotFoundError();
+    if (!by.admin && reportTakenByOther(cur, by)) throw new TakenError();
+    if (REPORT_ACTIVE.includes(status) && !REPORT_ACTIVE.includes(cur.status)) {
+      const twin = this.findActiveReport({ kind: cur.kind, tmdbId: cur.tmdb_id, season: cur.season, episode: cur.episode }, cur.reason);
+      if (twin && twin.id !== id) throw new InvalidError("there is another active report like this one");
+    }
+    const reset = status === "open";
+    const vals = [status, reset ? null : by.label, reset ? null : by.token, reset ? null : (by.worker ?? null), now()];
+    if (note === undefined) {
+      this.db.prepare("UPDATE reports SET status = ?, handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ? WHERE id = ?").run(...vals, id);
+    } else {
+      this.db
+        .prepare("UPDATE reports SET status = ?, handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ?, note = ? WHERE id = ?")
+        .run(...vals, cleanText(note, MAX_NOTE), id);
+    }
+  }
+
+  deleteReport(id: number) {
+    if (this.db.prepare("DELETE FROM reports WHERE id = ?").run(id).changes === 0) throw new NotFoundError();
+  }
+
+  activeReportCount(): number {
+    return Number(
+      (this.db.prepare(`SELECT COUNT(*) AS n FROM reports WHERE status IN (${REPORT_ACTIVE.map((s) => `'${s}'`).join(",")})`).get() as { n: number }).n,
+    );
   }
 
   deleteRequest(id: number) {

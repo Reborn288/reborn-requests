@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { type App, ASKS_PER_DAY, createApp, Limiter, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { type App, ASKS_PER_DAY, createApp, Limiter, REPORTS_PER_DAY, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
 import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
@@ -181,7 +181,7 @@ describe("with TMDB", () => {
   after(() => stop(e));
 
   test("pages are served with a strict CSP", async () => {
-    for (const p of ["/", "/admin", "/app.js", "/admin.js", "/common.js", "/style.css", "/logo.png", "/favicon.png"]) {
+    for (const p of ["/", "/admin", "/app.js", "/reports.js", "/admin.js", "/common.js", "/style.css", "/logo.png", "/favicon.png"]) {
       const r = await fetch(e.base + p);
       assert.equal(r.status, 200, p);
       assert.match(r.headers.get("content-security-policy")!, /script-src 'self'/);
@@ -205,7 +205,7 @@ describe("with TMDB", () => {
   });
 
   test("anyone searches, asks and votes; collaborators decide", async () => {
-    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: false });
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: false, reports: true });
     const s = await req(e.base, "GET", "/api/search?type=movie&q=Blade");
     assert.equal(s.status, 200);
     assert.equal(s.body.results.length, 2, "results without an id are dropped");
@@ -374,7 +374,7 @@ describe("titles already in Reborn", () => {
   const ask = (body: object, from: string) => req(e.base, "POST", "/api/requests", { body, from });
 
   test("show as available and cannot be asked for", async () => {
-    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: true });
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: true, reports: true });
     assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=movie&ids=78,335984")).body, { have: { 78: true, 335984: false } });
     assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=series&ids=1399")).body, { have: { 1399: true } });
     assert.equal((await req(e.base, "GET", "/api/reborn?type=movie&ids=")).status, 400);
@@ -901,4 +901,128 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("reports of what Reborn has", () => {
+  let e: Env;
+  let rb: Server;
+  before(async () => {
+    rb = fakeReborn();
+    e = await start(true, fakeBase, true, await listen(rb));
+  });
+  after(async () => {
+    await stop(e);
+    await new Promise((ok) => rb.close(ok));
+  });
+  const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+  const ANA = "wkr_" + "e".repeat(43);
+  const LUIS = "wkr_" + "f".repeat(43);
+  const report = (body: object, from: string) => req(e.base, "POST", "/api/reports", { body, from });
+
+  test("anyone reports what Reborn has; the same problem adds «a mí también»", async () => {
+    const r = await report({ type: "movie", tmdb_id: 78, reason: "advert", release: "Blade.Runner.1982.1080p", detail: "sale el anuncio en bucle", nick: "Eva" }, "10.6.0.1");
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(r.body.report.status, "open");
+    assert.equal(r.body.report.title, "Blade Runner", "title from TMDB");
+    assert.equal(r.body.report.release, "Blade.Runner.1982.1080p");
+    assert.equal(r.body.report.poster, "https://image.tmdb.org/t/p/w342/abc.jpg");
+    const id = r.body.report.id as number;
+
+    // not in Reborn: nothing to report (ask for it instead)
+    const none = await report({ type: "movie", tmdb_id: 335984, reason: "unavailable" }, "10.6.0.1");
+    assert.equal(none.status, 409);
+    assert.equal(none.body.code, "not_in_reborn");
+    assert.equal((await report({ type: "series", tmdb_id: 1399, season: 2, episode: 5, reason: "audio" }, "10.6.0.1")).body.code, "not_in_reborn");
+    assert.equal((await report({ type: "series", tmdb_id: 1399, season: 3, reason: "audio" }, "10.6.0.1")).body.code, "not_in_reborn");
+    // bad input
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "nope" }, "10.6.0.1")).status, 400);
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "other" }, "10.6.0.1")).status, 400, "«Otro» needs a detail");
+    assert.equal((await report({ type: "movie", tmdb_id: 78, season: 1, reason: "audio" }, "10.6.0.1")).status, 400);
+
+    // the same problem from someone else counts once per address
+    const again = await report({ type: "movie", tmdb_id: 78, reason: "advert" }, "10.6.0.2");
+    assert.equal(again.status, 200);
+    assert.equal(again.body.created, false);
+    assert.equal(again.body.counted, true);
+    assert.equal(again.body.report.id, id);
+    assert.equal(again.body.report.votes, 2);
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "advert" }, "10.6.0.2")).body.counted, false);
+    const v = await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.3" });
+    assert.equal(v.status, 200);
+    assert.equal(v.body.counted, true);
+    assert.equal(v.body.report.votes, 3);
+    assert.equal((await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.3" })).body.counted, false);
+    assert.equal((await req(e.base, "POST", "/api/reports/99999/vote", { from: "10.6.0.3" })).status, 404);
+
+    // another reason, or «Otro», is its own report
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "subtitles" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "other", detail: "uno" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "other", detail: "dos" }, "10.6.0.4")).status, 201);
+    // an episode or a season Reborn has something of
+    assert.equal((await report({ type: "series", tmdb_id: 1399, season: 2, episode: 2, reason: "wrong" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ type: "series", tmdb_id: 1399, season: 2, reason: "quality" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ type: "series", tmdb_id: 1399, reason: "unavailable" }, "10.6.0.4")).status, 201);
+
+    const list = await req(e.base, "GET", "/api/reports");
+    assert.equal(list.status, 200);
+    assert.equal(list.body.total, 7);
+    assert.equal(list.body.items[0].id, id, "most voted first");
+    assert.equal(list.body.items[0].mine, undefined);
+    assert.equal((await req(e.base, "GET", "/api/reports?type=series")).body.total, 3);
+    assert.equal((await req(e.base, "GET", "/api/reports?q=1080p")).body.total, 1, "the version is searched too");
+    assert.equal((await req(e.base, "GET", "/api/reports?status=resolved")).body.total, 0);
+  });
+
+  test("collaborators and uploaders review, resolve or dismiss; someone else's review is theirs", async () => {
+    e.store.replaceWorkers([
+      { id: "w-ana", nick: "ana", token_hash: sha(ANA) },
+      { id: "w-luis", nick: "luis", token_hash: sha(LUIS) },
+    ]);
+    const id = e.store.findActiveReport({ kind: "movie", tmdbId: 78, season: null, episode: null }, "advert")!.id;
+    const set = (auth: string | undefined, st: string, note?: string) =>
+      req(e.base, "POST", `/api/reports/${id}/status`, { auth, body: note === undefined ? { status: st } : { status: st, note } });
+    assert.equal((await set(undefined, "resolved")).status, 401);
+    assert.equal((await set(ANA, "nope")).status, 400);
+    assert.equal((await set(ANA, "in_review")).status, 204);
+    assert.equal(e.store.getReport(id)!.handled_by, "ana");
+    const mine = await req(e.base, "GET", "/api/reports", { auth: ANA });
+    assert.equal(mine.body.items.find((x: { id: number }) => x.id === id).mine, true);
+    assert.equal(mine.body.items[0].id, id, "«En revisión» first");
+    const taken = await set(LUIS, "dismissed");
+    assert.equal(taken.status, 409);
+    assert.equal(taken.body.code, "taken");
+    assert.equal((await set(ANA, "resolved", "retirado el NZB con anuncio")).status, 204);
+    const done = e.store.getReport(id)!;
+    assert.equal(done.status, "resolved");
+    assert.equal(done.note, "retirado el NZB con anuncio");
+    assert.equal((await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.9" })).body.counted, false, "closed: no more «a mí también»");
+    assert.equal((await req(e.base, "GET", "/api/reports?status=resolved")).body.items[0].note, "retirado el NZB con anuncio");
+
+    // once resolved, the same problem is a new report; the old one cannot be reopened beside it
+    const fresh = await report({ type: "movie", tmdb_id: 78, reason: "advert" }, "10.6.0.10");
+    assert.equal(fresh.status, 201);
+    assert.notEqual(fresh.body.report.id, id);
+    assert.equal((await set(LUIS, "open")).status, 400);
+
+    // the admin sees them all, changes any and deletes
+    const admin = await adminSession(e.base);
+    const all = await req(e.base, "GET", "/api/admin/reports?status=all", { auth: admin });
+    assert.equal(all.status, 200);
+    assert.equal(all.body.total, 8);
+    assert.equal(all.body.active, 7);
+    assert.equal((await req(e.base, "GET", "/api/admin/reports")).status, 401);
+    assert.equal((await req(e.base, "POST", `/api/reports/${fresh.body.report.id}/status`, { auth: LUIS, body: { status: "in_review" } })).status, 204);
+    assert.equal((await req(e.base, "POST", `/api/admin/reports/${fresh.body.report.id}`, { auth: admin, body: { status: "dismissed", note: "duplicado" } })).status, 204);
+    assert.equal(e.store.getReport(fresh.body.report.id)!.status, "dismissed");
+    assert.equal((await req(e.base, "DELETE", `/api/admin/reports/${id}`, { auth: admin })).status, 204);
+    assert.equal(e.store.getReport(id), null);
+    assert.equal((await req(e.base, "DELETE", `/api/admin/reports/${id}`, { auth: admin })).status, 404);
+  });
+
+  test("reports are limited per address and day", async () => {
+    for (let i = 0; i < REPORTS_PER_DAY; i++) await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
+    const r = await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
+    assert.equal(r.status, 429);
+    assert.equal((await req(e.base, "GET", "/api/info")).body.reports, true);
+  });
 });
