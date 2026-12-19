@@ -29,7 +29,7 @@ import {
   type Who,
 } from "./db.ts";
 import { Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
-import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
+import { backdropUrl, type Episode, posterUrl, type Season, type Sheet, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
   adminPassword: string;
@@ -42,14 +42,29 @@ export interface Config {
 /** The HTTP server plus the periodic check, which tests run by hand. */
 export type App = Server & { sweep(): Promise<number> };
 
-/** Statuses an uploader may set: take it, let it go, or say it is done. */
-const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "approved", "done"];
+/** Statuses an uploader may set: take it, let it go (back to pending), or say it is done. */
+const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "pending", "done"];
+/**
+ * A status from a client. «approved» («Aceptada») no longer exists: apps
+ * before 0.1.45 let a request go with it, so it means pending.
+ */
+function parseStatus(v: unknown): Status {
+  const s = v === "approved" ? "pending" : v;
+  if (!STATUSES.includes(s as Status)) throw new HttpError(400, "invalid", "unknown status");
+  return s as Status;
+}
 /** Uploads reported per hour and uploader. */
 export const UPLOADS_PER_HOUR = 600;
 /** «En curso» requests checked against Reborn per sweep. */
 const SWEEP_BATCH = 40;
 
-const BODY_MAX = 4 * 1024;
+const BODY_MAX = 32 * 1024;
+/** Requests changed by one bulk call (a long season fits). */
+const BULK_MAX = 2000;
+/** How long a title's TMDB sheet and a season's episodes are kept. */
+const SHEET_TTL_S = 7 * 86_400;
+/** Titles per page of the grouped list. */
+const TITLES_PAGE = 40;
 const SESSION_TTL_MS = 12 * 3600_000;
 /** TMDB searches (and season lists) per minute and address: enough to type with autocomplete. */
 export const SEARCHES_PER_MINUTE = 60;
@@ -202,6 +217,30 @@ function view(r: RequestRow, me?: Who) {
   };
 }
 
+/** A title with its requests, as the grouped list shows it. */
+function titleView(kind: Kind, tmdbId: number, rows: RequestRow[], me?: Who) {
+  const first = rows.find((r) => r.title) ?? rows[0];
+  return {
+    type: kind,
+    tmdb_id: tmdbId,
+    title: first?.title ?? null,
+    year: rows.find((r) => r.year)?.year ?? null,
+    poster: posterUrl(rows.find((r) => r.poster_path)?.poster_path ?? null),
+    votes: rows.reduce((n, r) => n + r.votes, 0),
+    requests: rows.map((r) => view(r, me)),
+  };
+}
+
+function sheetView(s: Sheet) {
+  const { poster_path, backdrop_path, ...rest } = s;
+  return { ...rest, poster: posterUrl(poster_path), backdrop: backdropUrl(backdrop_path) };
+}
+
+/** Which statuses a list name means. */
+function statusesOf(which: string | null): Status[] {
+  return which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : which === "in_progress" ? ["in_progress"] : [...OPEN];
+}
+
 export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Reborn({ apiBase: null, timeoutMs: 5000 })): App {
   const adminHash = createHash("sha256").update(cfg.adminPassword).digest();
   const sessions = new Map<string, number>();
@@ -296,6 +335,33 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     return p;
   };
 
+  /** A title's TMDB sheet, from the cache or TMDB; null when TMDB is off or fails. */
+  const sheetOf = async (kind: Kind, id: number): Promise<Sheet | null> => {
+    const key = `sheet:${kind}:${id}`;
+    const hit = store.cached<Sheet>(key, SHEET_TTL_S);
+    if (hit) return hit;
+    if (!tmdb.enabled) return null;
+    try {
+      const v = await tmdbCall(() => tmdb.sheet(kind, id));
+      store.cache(key, v);
+      return v;
+    } catch (e) {
+      if (e instanceof HttpError && e.code === "not_on_tmdb") return null;
+      throw e;
+    }
+  };
+
+  /** A season's episodes, from the cache or TMDB. */
+  const episodesOf = async (id: number, n: number): Promise<Episode[]> => {
+    const key = `season:${id}:${n}`;
+    const hit = store.cached<Episode[]>(key, SHEET_TTL_S);
+    if (hit) return hit;
+    if (!tmdb.enabled) throw new HttpError(503, "no_search", "title search is not available");
+    const v = await tmdbCall(() => tmdb.season(id, n));
+    store.cache(key, v);
+    return v;
+  };
+
   /**
    * True when Reborn already has what the target asks for: the film, the
    * episode, every episode of the season, or every season of the series.
@@ -334,7 +400,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     reborn.forget(kind, tmdbId);
     const closed: number[] = [];
     const taken: number[] = [];
-    const open = store.listRequests({ statuses: [...OPEN], kind, tmdbIds: [tmdbId], limit: 500 }).items;
+    const open = store.listRequests({ statuses: [...OPEN], kind, tmdbIds: [tmdbId], limit: 20_000, max: 20_000 }).items;
     for (const r of open) {
       let exact: boolean;
       if (kind === "movie") exact = true;
@@ -480,12 +546,48 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
         }),
       });
     }
+    if (path === "/api/titles" && m === "GET") {
+      // grouped by title: a film, or a series with its seasons and episodes
+      const me = req.headers.authorization ? collaborator(req) : undefined;
+      const type = url.searchParams.get("type");
+      const offset = Number(url.searchParams.get("offset") ?? 0);
+      const { items, total } = store.listTitles({
+        statuses: statusesOf(url.searchParams.get("status")),
+        kind: type === "movie" || type === "series" ? type : undefined,
+        q: url.searchParams.get("q") ?? undefined,
+        limit: TITLES_PAGE,
+        offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
+      });
+      return send(res, 200, { total, items: items.map((g) => titleView(g.kind, g.tmdb_id, g.requests, me)) });
+    }
+    const title = path.match(/^\/api\/titles\/(movie|series)\/(\d+)$/);
+    if (title && m === "GET") {
+      // one title: TMDB's sheet and every request for it
+      const me = req.headers.authorization ? collaborator(req) : undefined;
+      const kind = parseKind(title[1]);
+      const id = parseId(title[2]);
+      const rows = store.titleRequests(kind, id);
+      let sheet: Sheet | null = null;
+      if (searches.hit(ipOf(req))) {
+        try {
+          sheet = await sheetOf(kind, id);
+        } catch {
+          /* the requests are shown without the sheet */
+        }
+      }
+      return send(res, 200, { ...titleView(kind, id, rows, me), info: sheet ? sheetView(sheet) : null });
+    }
+    const episodes = path.match(/^\/api\/tv\/(\d+)\/season\/(\d+)$/);
+    if (episodes && m === "GET") {
+      if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
+      const n = Number(episodes[2]);
+      if (!Number.isInteger(n) || n > 500) throw new HttpError(404, "not_found", "not found");
+      return send(res, 200, { episodes: await episodesOf(parseId(episodes[1]), n) });
+    }
     if (path === "/api/requests" && m === "GET") {
       // signed in (optional): each item says whether it is the caller's
       const me = req.headers.authorization ? collaborator(req) : undefined;
-      const which = url.searchParams.get("status") ?? "open";
-      const statuses: Status[] =
-        which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : which === "in_progress" ? ["in_progress"] : [...OPEN];
+      const statuses = statusesOf(url.searchParams.get("status"));
       const type = url.searchParams.get("type");
       const offset = Number(url.searchParams.get("offset") ?? 0);
       const tmdb = url.searchParams.get("tmdb");
@@ -550,13 +652,25 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       for (const e of episodes) checkTarget({ kind, tmdbId, season, episode: e });
       return send(res, 200, await reportUpload(me, kind, tmdbId, season, episodes));
     }
+    if (path === "/api/requests/status" && m === "POST") {
+      // several at once: a few episodes, a whole season…
+      const me = collaborator(req);
+      const b = await readJson(req);
+      const status = parseStatus(b.status);
+      if (me.worker && !UPLOADER_STATUSES.includes(status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
+      const ids = Array.isArray(b.ids) ? b.ids.map(Number) : [];
+      if (ids.length === 0 || ids.length > BULK_MAX || ids.some((n: number) => !Number.isInteger(n) || n <= 0)) {
+        throw new HttpError(400, "invalid", `1 to ${BULK_MAX} request ids`);
+      }
+      return send(res, 200, store.setStatusMany(ids, status, b.note === undefined ? undefined : String(b.note ?? ""), me));
+    }
     const decide = path.match(/^\/api\/requests\/(\d+)\/status$/);
     if (decide && m === "POST") {
       const me = collaborator(req);
       const b = await readJson(req);
-      if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-      if (me.worker && !UPLOADER_STATUSES.includes(b.status as Status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
-      store.setStatus(parseId(decide[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), me);
+      const status = parseStatus(b.status);
+      if (me.worker && !UPLOADER_STATUSES.includes(status)) throw new HttpError(403, "forbidden", "uploaders can take, let go or finish requests");
+      store.setStatus(parseId(decide[1]), status, b.note === undefined ? undefined : String(b.note ?? ""), me);
       return send(res, 204, undefined);
     }
 
@@ -610,8 +724,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
         }
         if (parts.length === 2 && m === "POST") {
           const b = await readJson(req);
-          if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null, admin: true });
+          store.setStatus(parseId(parts[1]), parseStatus(b.status), b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null, admin: true });
           return send(res, 204, undefined);
         }
         if (parts.length === 2 && m === "DELETE") {

@@ -5,10 +5,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type Kind = "movie" | "series";
-export type Status = "pending" | "approved" | "in_progress" | "rejected" | "done";
-export const STATUSES: readonly Status[] = ["pending", "approved", "in_progress", "rejected", "done"];
+export type Status = "pending" | "in_progress" | "rejected" | "done";
+export const STATUSES: readonly Status[] = ["pending", "in_progress", "rejected", "done"];
 /** Still open: anyone may vote, a collaborator may take it. */
-export const OPEN: readonly Status[] = ["pending", "approved", "in_progress"];
+export const OPEN: readonly Status[] = ["pending", "in_progress"];
 
 /** Stored in `season` for a film or a whole series, and in `episode` for a whole season. */
 const WHOLE = -1;
@@ -87,6 +87,19 @@ const MIGRATIONS = [
      synced_at INTEGER NOT NULL
    );
    ALTER TABLE requests ADD COLUMN handled_by_worker TEXT;`,
+  // Requests grouped by title (a series with its seasons and episodes), and
+  // a cache of TMDB's sheet of each title and of each season's episodes.
+  `CREATE INDEX requests_title ON requests(kind, tmdb_id, status);
+   CREATE TABLE tmdb_cache (
+     key TEXT PRIMARY KEY,
+     json TEXT NOT NULL,
+     fetched_at INTEGER NOT NULL
+   );`,
+  // «Aceptada» (approved) is gone: letting a request go puts it back to
+  // pending, and the ones left «approved» are pending and nobody's again.
+  // (The column's CHECK still allows it; nothing writes it any more.)
+  `UPDATE requests SET status = 'pending', handled_by = NULL, handled_by_token = NULL, handled_by_worker = NULL
+     WHERE status = 'approved';`,
 ];
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -394,7 +407,7 @@ export class Store {
    * Requests in the given statuses, most voted first; optionally only some
    * TMDB ids or titles containing `q`.
    */
-  listRequests(f: { statuses: Status[]; kind?: Kind; tmdbIds?: number[]; q?: string; limit?: number; offset?: number }): {
+  listRequests(f: { statuses: Status[]; kind?: Kind; tmdbIds?: number[]; q?: string; limit?: number; offset?: number; max?: number }): {
     items: RequestRow[];
     total: number;
   } {
@@ -420,7 +433,7 @@ export class Store {
     const items = (
       this.db
         .prepare(`${SELECT} WHERE ${w} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`)
-        .all(...args, Math.min(Math.max(f.limit ?? 100, 0), 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
+        .all(...args, Math.min(Math.max(f.limit ?? 100, 0), f.max ?? 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
     ).map(toRow);
     return { items, total };
   }
@@ -513,6 +526,202 @@ export class Store {
       throw e;
     }
     return n;
+  }
+
+  /**
+   * Titles (a film, or a series with all its requests) with requests in the
+   * given statuses, most voted first («done»: last closed first). Each title
+   * comes with those requests, by season and episode.
+   */
+  listTitles(f: { statuses: Status[]; kind?: Kind; q?: string; limit?: number; offset?: number }): {
+    items: { kind: Kind; tmdb_id: number; requests: RequestRow[] }[];
+    total: number;
+  } {
+    const statuses = f.statuses.filter((s) => STATUSES.includes(s));
+    if (statuses.length === 0) return { items: [], total: 0 };
+    const where = [`status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
+    const args: (string | number)[] = [];
+    if (f.kind) where.push(`kind = '${f.kind === "series" ? "series" : "movie"}'`);
+    const q = cleanText(f.q, 100);
+    if (q) {
+      where.push("title LIKE ? ESCAPE '\\'");
+      args.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    }
+    const w = where.join(" AND ");
+    const total = Number(
+      (this.db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM requests WHERE ${w} GROUP BY kind, tmdb_id)`).get(...args) as { n: number }).n,
+    );
+    const order =
+      statuses.length === 1 && statuses[0] === "done" ? "MAX(updated_at) DESC" : "SUM(votes) DESC, MAX(status = 'in_progress') DESC, MIN(created_at) DESC";
+    const groups = this.db
+      .prepare(`SELECT kind, tmdb_id FROM requests WHERE ${w} GROUP BY kind, tmdb_id ORDER BY ${order}, tmdb_id DESC LIMIT ? OFFSET ?`)
+      .all(...args, Math.min(Math.max(f.limit ?? 40, 0), 200), Math.max(f.offset ?? 0, 0)) as { kind: Kind; tmdb_id: number }[];
+    const rows = this.db.prepare(`${SELECT} WHERE ${w} AND kind = ? AND tmdb_id = ? ORDER BY season, episode, id`);
+    return {
+      total,
+      items: groups.map((g) => ({
+        kind: g.kind,
+        tmdb_id: Number(g.tmdb_id),
+        requests: (rows.all(...args, g.kind, g.tmdb_id) as Record<string, unknown>[]).map(toRow),
+      })),
+    };
+  }
+
+  /** Every request for one title, whatever its status, by season and episode. */
+  titleRequests(kind: Kind, tmdbId: number): RequestRow[] {
+    return (
+      this.db.prepare(`${SELECT} WHERE kind = ? AND tmdb_id = ? ORDER BY season, episode, id LIMIT 20000`).all(kind, tmdbId) as Record<string, unknown>[]
+    ).map(toRow);
+  }
+
+  /**
+   * Changes the status of several requests at once (all or nothing per
+   * request): those «En curso» with someone else are skipped.
+   */
+  setStatusMany(ids: number[], status: Status, note: string | undefined, by: Who): { changed: number[]; skipped: number[] } {
+    if (!STATUSES.includes(status)) throw new InvalidError("unknown status");
+    const changed: number[] = [];
+    const skipped: number[] = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const id of new Set(ids)) {
+        const cur = this.getRequest(id);
+        if (!cur || (!by.admin && takenByOther(cur, by))) {
+          skipped.push(id);
+          continue;
+        }
+        if (cur.status === status && note === undefined) continue;
+        this.setStatus(id, status, note, by);
+        changed.push(id);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return { changed, skipped };
+  }
+
+  /** A cached TMDB answer younger than `maxAgeS`, or null. */
+  cached<T>(key: string, maxAgeS: number): T | null {
+    const r = this.db.prepare("SELECT json, fetched_at FROM tmdb_cache WHERE key = ?").get(key) as { json: string; fetched_at: number } | undefined;
+    if (!r || now() - Number(r.fetched_at) > maxAgeS) return null;
+    try {
+      return JSON.parse(r.json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  cache(key: string, value: unknown) {
+    this.db.prepare("INSERT INTO tmdb_cache (key, json, fetched_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at").run(
+      key,
+      JSON.stringify(value),
+      now(),
+    );
+  }
+
+  /**
+   * Brings what a catalog is missing (`source`) up to date, one request per
+   * film or episode:
+   * - a film or episode still missing keeps its request (note refreshed) or
+   *   gets a new pending one with no votes;
+   * - an imported season or whole series becomes one request per missing
+   *   episode; if someone had taken it, the episodes keep their status and
+   *   who has it;
+   * - imported requests for what is no longer missing are closed as done
+   *   (Reborn has it now).
+   * Requests asked on the site are never touched. With `dryRun`, nothing is
+   * written and only the counts are returned.
+   */
+  syncMissing(
+    source: string,
+    items: { target: Target; info: Info; note: string | null }[],
+    dryRun = false,
+  ): { added: number; kept: number; expanded: number; closed: number } {
+    const tag = cleanText(source, MAX_LABEL);
+    if (!tag) throw new InvalidError("source required");
+    for (const it of items) checkTarget(it.target);
+    const key = (k: string, t: number, s: number, e: number) => `${k}|${t}|${s}|${e}`;
+    const want = new Map<string, (typeof items)[number]>();
+    const bySeason = new Map<string, (typeof items)[number][]>();
+    for (const it of items) {
+      const g = it.target;
+      if (g.kind === "series" && (g.season === null || g.episode === null)) throw new InvalidError("series must come by episode");
+      want.set(key(g.kind, g.tmdbId, g.season ?? WHOLE, g.episode ?? WHOLE), it);
+      if (g.kind === "series") {
+        for (const sk of [key("series", g.tmdbId, g.season!, WHOLE), key("series", g.tmdbId, WHOLE, WHOLE)]) {
+          const l = bySeason.get(sk) ?? [];
+          l.push(it);
+          bySeason.set(sk, l);
+        }
+      }
+    }
+    const t = now();
+    const out = { added: 0, kept: 0, expanded: 0, closed: 0 };
+    const ins = this.db.prepare(
+      `INSERT OR IGNORE INTO requests (kind, tmdb_id, season, episode, status, votes, title, year, poster_path, note, source,
+         handled_by, handled_by_token, handled_by_worker, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insert = (it: (typeof items)[number], status: Status, from: RequestRow | null) => {
+      const g = it.target;
+      if (dryRun) return this.findRequest(g) ? 0 : 1;
+      return Number(
+        ins.run(
+          g.kind, g.tmdbId, g.season ?? WHOLE, g.episode ?? WHOLE, status,
+          cleanText(it.info.title, 300) ?? from?.title ?? null, it.info.year ?? from?.year ?? null, it.info.poster_path ?? from?.poster_path ?? null,
+          cleanText(it.note, MAX_NOTE), tag, from?.handled_by ?? null, from?.handled_by_token ?? null, from?.handled_by_worker ?? null, t, t,
+        ).changes,
+      );
+    };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = (this.db.prepare(`${SELECT} WHERE source = ?`).all(tag) as Record<string, unknown>[]).map(toRow);
+      const seen = new Set<string>();
+      for (const r of existing) {
+        const k = key(r.kind, r.tmdb_id, r.season ?? WHOLE, r.episode ?? WHOLE);
+        const open = OPEN.includes(r.status);
+        const grouped = r.kind === "series" && (r.season === null || r.episode === null);
+        if (!grouped) {
+          const it = want.get(k);
+          if (it) {
+            seen.add(k);
+            out.kept++;
+            if (!dryRun) this.db.prepare("UPDATE requests SET note = ?, updated_at = ? WHERE id = ? AND note IS NOT ?").run(cleanText(it.note, MAX_NOTE), t, r.id, cleanText(it.note, MAX_NOTE));
+          } else if (open) {
+            out.closed++;
+            if (!dryRun) this.closeDone(r.id);
+          }
+          continue;
+        }
+        if (!open) continue;
+        const eps = bySeason.get(k) ?? [];
+        if (eps.length === 0) {
+          out.closed++;
+          if (!dryRun) this.closeDone(r.id);
+          continue;
+        }
+        // one request per missing episode, keeping who had it
+        for (const it of eps) {
+          const ek = key("series", it.target.tmdbId, it.target.season!, it.target.episode!);
+          if (seen.has(ek)) continue;
+          seen.add(ek);
+          out.expanded += insert(it, r.status, r);
+        }
+        if (!dryRun) this.db.prepare("DELETE FROM requests WHERE id = ?").run(r.id);
+      }
+      for (const [k, it] of want) {
+        if (seen.has(k)) continue;
+        out.added += insert(it, "pending", null);
+      }
+      if (dryRun) this.db.exec("ROLLBACK");
+      else this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return out;
   }
 
   deleteRequest(id: number) {
