@@ -24,12 +24,40 @@ export interface Season {
   episodes: number;
 }
 
+/** TMDB's sheet of a title, as the request pages show it. */
+export interface Sheet {
+  title: string | null;
+  original_title: string | null;
+  year: number | null;
+  poster_path: string | null;
+  backdrop_path: string | null;
+  overview: string | null;
+  tagline: string | null;
+  genres: string[];
+  rating: number | null;
+  /** Minutes (films; for series, a usual episode). */
+  runtime: number | null;
+  /** «Ended», «Returning Series», «Released»… as TMDB says it. */
+  status: string | null;
+  imdb_id: string | null;
+  /** Series only. */
+  seasons: (Season & { air_date: string | null })[];
+}
+
+/** One episode of a season. */
+export interface Episode {
+  episode: number;
+  name: string | null;
+  air_date: string | null;
+}
+
 export class TmdbNotFound extends Error {}
 export class TmdbFailed extends Error {}
 
 const POSTER = /^\/[A-Za-z0-9_-]{1,90}\.(jpg|jpeg|png|webp)$/;
 export const posterPath = (p: unknown) => (typeof p === "string" && POSTER.test(p) ? p : null);
 export const posterUrl = (p: string | null) => (p && POSTER.test(p) ? `https://image.tmdb.org/t/p/w342${p}` : null);
+export const backdropUrl = (p: string | null) => (p && POSTER.test(p) ? `https://image.tmdb.org/t/p/w780${p}` : null);
 
 function yearOf(d: unknown): number | null {
   if (typeof d !== "string") return null;
@@ -97,6 +125,52 @@ export class Tmdb {
       if (out.length >= 200) break;
     }
     return out.sort((a, b) => (a.season === 0 ? 1 : b.season === 0 ? -1 : a.season - b.season));
+  }
+
+  /** The whole sheet of a title (one call: details with its external ids). */
+  async sheet(kind: Kind, id: number): Promise<Sheet> {
+    const v = await this.get(kind === "movie" ? `/movie/${id}` : `/tv/${id}`, { append_to_response: "external_ids" });
+    const ext = (v.external_ids ?? {}) as Record<string, unknown>;
+    const imdb = typeof v.imdb_id === "string" ? v.imdb_id : typeof ext.imdb_id === "string" ? ext.imdb_id : null;
+    const rating = Number(v.vote_average);
+    const runtime = kind === "movie" ? Number(v.runtime) : Number(Array.isArray(v.episode_run_time) ? v.episode_run_time[0] : NaN);
+    const seasons: Sheet["seasons"] = [];
+    for (const it of Array.isArray(v.seasons) ? (v.seasons as Record<string, unknown>[]) : []) {
+      const n = Number(it.season_number);
+      const episodes = Number(it.episode_count);
+      if (!Number.isInteger(n) || n < 0 || n > 500 || !Number.isInteger(episodes) || episodes < 0 || episodes > 5000) continue;
+      seasons.push({ season: n, name: cleanText(it.name, 100), episodes, air_date: typeof it.air_date === "string" ? it.air_date.slice(0, 10) : null });
+      if (seasons.length >= 200) break;
+    }
+    seasons.sort((a, b) => (a.season === 0 ? 1 : b.season === 0 ? -1 : a.season - b.season));
+    return {
+      title: cleanText(kind === "movie" ? (v.title ?? v.original_title) : (v.name ?? v.original_name), 200),
+      original_title: cleanText(kind === "movie" ? v.original_title : v.original_name, 200),
+      year: yearOf(kind === "movie" ? v.release_date : v.first_air_date),
+      poster_path: posterPath(v.poster_path),
+      backdrop_path: posterPath(v.backdrop_path),
+      overview: cleanText(v.overview, 2000),
+      tagline: cleanText(v.tagline, 300),
+      genres: (Array.isArray(v.genres) ? (v.genres as Record<string, unknown>[]) : []).map((g) => cleanText(g.name, 40)).filter((g): g is string => !!g).slice(0, 8),
+      rating: Number.isFinite(rating) && rating > 0 ? Math.round(rating * 10) / 10 : null,
+      runtime: Number.isInteger(runtime) && runtime > 0 && runtime < 2000 ? runtime : null,
+      status: cleanText(v.status, 40),
+      imdb_id: imdb && /^tt\d{1,10}$/.test(imdb) ? imdb : null,
+      seasons,
+    };
+  }
+
+  /** The episodes of one season, with their names. */
+  async season(id: number, n: number): Promise<Episode[]> {
+    const v = await this.get(`/tv/${id}/season/${n}`);
+    const out: Episode[] = [];
+    for (const it of Array.isArray(v.episodes) ? (v.episodes as Record<string, unknown>[]) : []) {
+      const e = Number(it.episode_number);
+      if (!Number.isInteger(e) || e < 1 || e > 5000) continue;
+      out.push({ episode: e, name: cleanText(it.name, 200), air_date: typeof it.air_date === "string" ? it.air_date.slice(0, 10) : null });
+      if (out.length >= 5000) break;
+    }
+    return out;
   }
 
   async details(kind: Kind, id: number): Promise<Info> {

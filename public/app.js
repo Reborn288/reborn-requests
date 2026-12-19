@@ -2,7 +2,7 @@
 // link when the server has no key), picks the film, a whole series, a season
 // or one episode, and asks; and votes on what others asked for. With a
 // collaborator token, each request also gets Accept / Done / Reject.
-import { ApiError, call, chip, el, notice, poster, statusChip, titleOf, tmdbLink, what } from "./common.js";
+import { ApiError, call, chip, el, notice, poster, statusChip, titleOf } from "./common.js";
 
 const TOKEN_KEY = "reborn.requests.token";
 const NICK_KEY = "reborn.requests.nick";
@@ -50,6 +50,7 @@ function setCollaborator(m) {
 }
 
 function logout() {
+  if ($("detail").open) closeDetail();
   token = "";
   localStorage.removeItem(TOKEN_KEY);
   setCollaborator(null);
@@ -275,7 +276,7 @@ function closePick() {
   $("pick").classList.add("hidden");
 }
 
-// ───── list ─────
+// ───── list (one card per title) ─────
 
 const DECISIONS = [
   ["in_progress", "En curso", ""],
@@ -285,29 +286,39 @@ const DECISIONS = [
   ["pending", "A pendiente", "secondary"],
 ];
 const UPLOADER_ALLOWED = new Set(["in_progress", "approved", "done"]);
+const OPEN_STATUSES = new Set(["pending", "approved", "in_progress"]);
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const seasonName = (s) => (s === 0 ? "Especiales" : `Temporada ${s}`);
 
-async function decide(x, status) {
-  let note;
-  if (status === "done" || status === "rejected") {
-    const n = prompt(status === "done" ? "Nota para quien lo pidió (opcional):" : "Motivo (opcional, se mostrará):", x.note ?? "");
-    if (n === null) return;
-    note = n;
+/** «Película», «Serie completa», «12 capítulos en 3 temporadas»… */
+function scopeText(g) {
+  if (g.type === "movie") return "Película";
+  const rs = g.requests;
+  const whole = rs.some((r) => r.season === null);
+  const fullSeasons = new Set(rs.filter((r) => r.season !== null && r.episode === null).map((r) => r.season));
+  const eps = rs.filter((r) => r.episode !== null);
+  const epSeasons = new Set(eps.map((r) => r.season));
+  const parts = [];
+  if (whole) parts.push("Serie completa");
+  if (fullSeasons.size) parts.push(fullSeasons.size === 1 ? `${seasonName([...fullSeasons][0])} entera` : `${fullSeasons.size} temporadas enteras`);
+  if (eps.length) {
+    const where = epSeasons.size === 1 ? seasonName([...epSeasons][0]).toLowerCase() : `${epSeasons.size} temporadas`;
+    parts.push(`${plural(eps.length, "capítulo", "capítulos")} (${eps.length === 1 ? `T${eps[0].season}E${eps[0].episode}` : where})`);
   }
-  try {
-    await call("POST", `/api/requests/${x.id}/status`, { auth: token, body: note === undefined ? { status } : { status, note } });
-    notice($("list-msg"), "");
-    loadList();
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) logout();
-    notice($("list-msg"), errText(e), false);
-  }
+  return parts.join(" · ");
 }
 
-function item(x) {
-  const open = x.status === "pending" || x.status === "approved" || x.status === "in_progress";
-  const vote = open ? el("button", { type: "button", class: "outline", title: "Votar" }, `▲ ${x.votes}`) : chip(`▲ ${x.votes}`);
-  if (open) vote.addEventListener("click", () => ask(x.type, x.tmdb_id, x.season, x.episode, vote));
-  const by = [
+/** The status chip of a title: the status of all its requests, or how many are «En curso». */
+function groupChip(g) {
+  const ss = new Set(g.requests.map((r) => r.status));
+  if (ss.size === 1) return statusChip([...ss][0]);
+  const n = g.requests.filter((r) => r.status === "in_progress").length;
+  return n ? chip(`${n} en curso`, "accent") : statusChip(g.requests[0].status);
+}
+
+/** The person asking for a request, its source and who has it, as short lines. */
+function whoLines(x) {
+  return [
     x.nick ? `pedida por ${x.nick}` : null,
     x.source ? `falta respecto a ${x.source}` : null,
     x.handled_by && x.status !== "pending"
@@ -316,33 +327,295 @@ function item(x) {
         ? "hecha (ya en Reborn)"
         : null,
   ].filter(Boolean);
-  const takenByOther = x.status === "in_progress" && x.mine === false;
-  const allowed =
-    me && !takenByOther
-      ? DECISIONS.filter(([s]) => s !== x.status && (!me.uploader || UPLOADER_ALLOWED.has(s)))
-      : [];
-  const actions = allowed.length
-    ? el(
-        "div",
-        { class: "decide" },
-        ...allowed.map(([s, label, cls]) => {
-          const text = me.uploader && s === "approved" && x.status === "in_progress" ? "Soltar" : label;
-          const b = el("button", { type: "button", class: cls }, text);
-          b.addEventListener("click", () => decide(x, s));
-          return b;
-        }),
-      )
-    : null;
+}
+
+function voteButton(x) {
+  if (!OPEN_STATUSES.has(x.status)) return chip(`▲ ${x.votes}`);
+  const b = el("button", { type: "button", class: "outline small-btn", title: "Votar" }, `▲ ${x.votes}`);
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    ask(x.type, x.tmdb_id, x.season, x.episode, b).then((r) => r && detail && openDetail(detail.type, detail.tmdb_id));
+  });
+  return b;
+}
+
+function card(g) {
+  const single = g.requests.length === 1 ? g.requests[0] : null;
+  const sources = [...new Set(g.requests.map((r) => r.source).filter(Boolean))];
+  const lines = single ? whoLines(single) : sources.map((s) => `falta respecto a ${s}`);
+  const inProgress = g.requests.filter((r) => r.status === "in_progress");
+  if (!single && inProgress.length) lines.push(`en curso por ${[...new Set(inProgress.map((r) => r.handled_by).filter(Boolean))].join(", ")}`);
+  const open = () => openDetail(g.type, g.tmdb_id);
+  const box = el(
+    "div",
+    { class: "hit clickable", tabindex: "0", role: "button", "aria-label": `Ver ${g.title ?? `TMDB ${g.tmdb_id}`}` },
+    el("div", { class: "cover" }, poster(g.poster, false, g.title ?? `TMDB ${g.tmdb_id}`), el("div", { class: "badge" }, groupChip(g))),
+    el("div", { class: "t" }, titleOf(g)),
+    el("div", { class: "muted small" }, el("div", { class: "scope" }, scopeText(g)), ...lines.map((b) => el("div", {}, b))),
+    el("div", { class: "actions" }, single ? voteButton(single) : chip(`▲ ${g.votes}`), el("span", { class: "small link" }, "Ver detalles")),
+  );
+  box.addEventListener("click", open);
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      open();
+    }
+  });
+  return box;
+}
+
+// ───── one title: TMDB's sheet, its seasons and episodes ─────
+
+/** The title shown in the dialog: { type, tmdb_id, info, requests }. */
+let detail = null;
+/** Requests ticked in the dialog. */
+const selected = new Set();
+/** Show done and rejected requests too. */
+let showClosed = false;
+/** Episode names by "id:season" (loaded when a season opens). */
+const episodeNames = new Map();
+let detailSeq = 0;
+
+async function openDetail(type, id) {
+  const mine = ++detailSeq;
+  const dlg = $("detail");
+  if (!dlg.open) {
+    selected.clear();
+    showClosed = false;
+    $("detail-body").replaceChildren(el("p", { class: "muted" }, "Cargando…"));
+    dlg.showModal();
+  }
+  try {
+    const r = await call("GET", `/api/titles/${type}/${id}`, { auth: token || undefined });
+    if (mine !== detailSeq) return;
+    detail = r;
+    for (const x of [...selected]) if (!r.requests.some((q) => q.id === x)) selected.delete(x);
+    renderDetail();
+  } catch (e) {
+    if (mine !== detailSeq) return;
+    if (e instanceof ApiError && e.status === 401 && token) logout();
+    $("detail-body").replaceChildren(el("p", { class: "muted" }, errText(e)));
+  }
+}
+
+function closeDetail() {
+  detailSeq++;
+  detail = null;
+  selected.clear();
+  if ($("detail").open) $("detail").close();
+}
+
+/** Requests this caller may change (not «En curso» with someone else). */
+const canChange = (x) => !!me && !(x.status === "in_progress" && x.mine === false);
+
+function sheet(g) {
+  const i = g.info;
+  const facts = [
+    g.year ?? i?.year,
+    i?.runtime ? (g.type === "movie" ? `${i.runtime} min` : `${i.runtime} min por capítulo`) : null,
+    g.type === "series" && i?.seasons?.length ? plural(i.seasons.filter((s) => s.season > 0).length, "temporada", "temporadas") : null,
+    i?.status ? { Ended: "Finalizada", "Returning Series": "En emisión", Canceled: "Cancelada", Released: "Estrenada", "In Production": "En producción", Planned: "Prevista" }[i.status] ?? i.status : null,
+  ].filter(Boolean);
+  const links = [
+    el("a", { href: `https://www.themoviedb.org/${g.type === "series" ? "tv" : "movie"}/${g.tmdb_id}`, target: "_blank", rel: "noreferrer" }, `TMDB ${g.tmdb_id}`),
+    i?.imdb_id ? el("a", { href: `https://www.imdb.com/title/${i.imdb_id}/`, target: "_blank", rel: "noreferrer" }, "IMDb") : null,
+  ];
   return el(
     "div",
-    { class: "hit" },
-    el("div", { class: "cover" }, poster(x.poster, false, x.title ?? `TMDB ${x.tmdb_id}`), el("div", { class: "badge" }, statusChip(x.status))),
-    el("div", { class: "t" }, titleOf(x)),
-    el("div", { class: "muted small" }, what(x), ...by.map((b) => el("div", {}, b))),
-    x.note ? el("div", { class: "small note" }, x.note) : null,
-    el("div", { class: "actions" }, vote, el("span", { class: "small" }, tmdbLink(x))),
-    actions,
+    { class: "sheet" },
+    el("div", { class: "sheet-poster" }, poster(i?.poster ?? g.poster, false, g.title ?? "")),
+    el(
+      "div",
+      { class: "sheet-body" },
+      el("h2", { id: "detail-title" }, i?.title ?? g.title ?? `TMDB ${g.tmdb_id}`),
+      i?.original_title && i.original_title !== (i?.title ?? g.title) ? el("div", { class: "muted small" }, i.original_title) : null,
+      el("div", { class: "row facts" }, i?.rating ? chip(`★ ${i.rating.toLocaleString("es-ES")}`, "warn") : null, ...facts.map((f) => el("span", { class: "muted small" }, String(f)))),
+      i?.genres?.length ? el("div", { class: "row" }, ...i.genres.map((x) => chip(x))) : null,
+      i?.tagline ? el("p", { class: "tagline" }, i.tagline) : null,
+      i?.overview ? el("p", { class: "overview" }, i.overview) : el("p", { class: "muted small" }, i ? "Sin sinopsis en TMDB." : "No se pudo cargar la ficha de TMDB."),
+      el("div", { class: "row small" }, ...links),
+    ),
   );
+}
+
+/** One request line: tick, what it is, status, who, votes. */
+function line(x, label, sub, commonNote) {
+  const tick = me
+    ? el("input", { type: "checkbox", "aria-label": `Seleccionar ${label}`, disabled: !canChange(x) })
+    : null;
+  if (tick) {
+    tick.checked = selected.has(x.id);
+    tick.addEventListener("change", () => {
+      if (tick.checked) selected.add(x.id);
+      else selected.delete(x.id);
+      renderBar();
+      for (const s of document.querySelectorAll(".season")) s.dispatchEvent(new Event("sync"));
+    });
+  }
+  const who = whoLines(x).filter((w) => !w.startsWith("falta respecto"));
+  return el(
+    "li",
+    { class: OPEN_STATUSES.has(x.status) ? "" : "closed" },
+    tick ? el("label", { class: "tick" }, tick) : null,
+    el(
+      "div",
+      { class: "body" },
+      el("div", { class: "t" }, label, sub ? el("span", { class: "muted" }, ` · ${sub}`) : null),
+      who.length || (x.note && x.note !== commonNote) ? el("div", { class: "muted small" }, [...who, x.note && x.note !== commonNote ? x.note : null].filter(Boolean).join(" · ")) : null,
+    ),
+    statusChip(x.status),
+    voteButton(x),
+  );
+}
+
+async function loadEpisodeNames(id, season, box) {
+  const key = `${id}:${season}`;
+  if (episodeNames.has(key)) return;
+  episodeNames.set(key, null);
+  try {
+    const r = await call("GET", `/api/tv/${id}/season/${season}`);
+    episodeNames.set(key, new Map(r.episodes.map((e) => [e.episode, e])));
+    if (detail?.tmdb_id === id && box.isConnected) renderDetail();
+  } catch {
+    episodeNames.delete(key);
+  }
+}
+
+function seasonBlock(g, season, rows, commonNote) {
+  const info = g.info?.seasons?.find((s) => s.season === season);
+  const names = episodeNames.get(`${g.tmdb_id}:${season}`);
+  const eps = rows.filter((r) => r.episode !== null);
+  const whole = rows.filter((r) => r.episode === null);
+  const changeable = rows.filter(canChange);
+  const all = me && changeable.length ? el("input", { type: "checkbox", "aria-label": `Seleccionar ${seasonName(season).toLowerCase()}` }) : null;
+  const counts = {};
+  for (const r of rows) counts[r.status] = (counts[r.status] ?? 0) + 1;
+  const box = el(
+    "details",
+    { class: "season" },
+    el(
+      "summary",
+      {},
+      all ? el("label", { class: "tick", onclick: (e) => e.stopPropagation() }, all) : null,
+      el("span", { class: "t" }, info?.name && info.name !== seasonName(season) ? `${seasonName(season)} · ${info.name}` : seasonName(season)),
+      el(
+        "span",
+        { class: "muted small grow-text" },
+        [whole.length ? "temporada entera" : null, eps.length ? `${eps.length}${info?.episodes ? ` de ${info.episodes}` : ""} ${eps.length === 1 && !info?.episodes ? "capítulo" : "capítulos"}` : null].filter(Boolean).join(" + "),
+      ),
+      ...Object.entries(counts).map(([s, n]) => chip(`${n} ${STATUS_SHORT[s] ?? s}`, STATUS_TONE[s])),
+    ),
+    el(
+      "ul",
+      { class: "list eps" },
+      ...whole.map((x) => line(x, "Temporada entera", null, commonNote)),
+      ...eps.map((x) => {
+        const e = names?.get?.(x.episode);
+        return line(x, `T${season}E${String(x.episode).padStart(2, "0")}`, e?.name ?? null, commonNote);
+      }),
+    ),
+  );
+  const sync = () => {
+    if (!all) return;
+    const n = changeable.filter((r) => selected.has(r.id)).length;
+    all.checked = n > 0 && n === changeable.length;
+    all.indeterminate = n > 0 && n < changeable.length;
+  };
+  box.addEventListener("sync", sync);
+  sync();
+  all?.addEventListener("change", () => {
+    for (const r of changeable) all.checked ? selected.add(r.id) : selected.delete(r.id);
+    renderDetail();
+  });
+  box.addEventListener("toggle", () => {
+    if (box.open) {
+      openSeasons.add(season);
+      if (g.info) loadEpisodeNames(g.tmdb_id, season, box);
+    } else openSeasons.delete(season);
+  });
+  if (openSeasons.has(season)) box.open = true;
+  return box;
+}
+const STATUS_SHORT = { pending: "pendientes", approved: "aceptadas", in_progress: "en curso", done: "hechas", rejected: "no aceptadas" };
+const STATUS_TONE = { pending: "warn", approved: "info", in_progress: "accent", done: "good", rejected: "bad" };
+/** Seasons left open in the dialog (kept across reloads of the same title). */
+const openSeasons = new Set();
+
+function renderDetail() {
+  const g = detail;
+  if (!g) return;
+  const rows = g.requests.filter((r) => showClosed || OPEN_STATUSES.has(r.status));
+  const closedN = g.requests.length - g.requests.filter((r) => OPEN_STATUSES.has(r.status)).length;
+  const noteCount = new Map();
+  for (const r of rows) if (r.note) noteCount.set(r.note, (noteCount.get(r.note) ?? 0) + 1);
+  const commonNote = rows.length > 1 ? [...noteCount].sort((a, b) => b[1] - a[1])[0]?.[0] : undefined;
+  const parts = [];
+  if (g.type === "movie" || rows.some((r) => r.season === null)) {
+    parts.push(el("ul", { class: "list eps" }, ...rows.filter((r) => r.season === null).map((x) => line(x, g.type === "movie" ? "Película" : "Serie completa", null, commonNote))));
+  }
+  const seasons = [...new Set(rows.filter((r) => r.season !== null).map((r) => r.season))].sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b));
+  if (seasons.length === 1 && openSeasons.size === 0) openSeasons.add(seasons[0]);
+  for (const s of seasons) parts.push(seasonBlock(g, s, rows.filter((r) => r.season === s), commonNote));
+  const changeable = rows.filter(canChange);
+  const head = el(
+    "div",
+    { class: "row head-row" },
+    el("h3", {}, "Peticiones ", el("span", { class: "muted small" }, String(rows.length))),
+    commonNote ? el("span", { class: "muted small grow-text" }, commonNote) : el("span", { class: "grow-text" }),
+    closedN
+      ? el("label", { class: "inline small" }, el("input", { type: "checkbox", checked: showClosed || undefined, onchange: (e) => ((showClosed = e.target.checked), renderDetail()) }), ` Ver también hechas o no aceptadas (${closedN})`)
+      : null,
+    me && changeable.length > 1
+      ? el("button", { type: "button", class: "outline small-btn", onclick: () => (changeable.every((r) => selected.has(r.id)) ? changeable.forEach((r) => selected.delete(r.id)) : changeable.forEach((r) => selected.add(r.id)), renderDetail()) }, changeable.every((r) => selected.has(r.id)) ? "Quitar selección" : "Seleccionar todo")
+      : null,
+  );
+  $("detail-body").replaceChildren(
+    sheet(g),
+    el("div", { class: "reqs" }, head, rows.length ? parts : el("p", { class: "muted" }, "No queda nada abierto de este título."), !me ? el("p", { class: "muted small" }, "Los colaboradores y subidores pueden marcar capítulos sueltos o temporadas enteras entrando con su token.") : null),
+  );
+  renderBar();
+}
+
+/** The bar of actions for the ticked requests. */
+function renderBar() {
+  const bar = $("detail-bar");
+  const ids = [...selected];
+  if (!me || !detail || ids.length === 0) return bar.replaceChildren(), bar.classList.add("hidden");
+  const rows = detail.requests.filter((r) => selected.has(r.id));
+  const allowed = DECISIONS.filter(([s]) => (!me.uploader || UPLOADER_ALLOWED.has(s)) && rows.some((r) => r.status !== s));
+  bar.classList.remove("hidden");
+  bar.replaceChildren(
+    el("span", { class: "grow-text" }, plural(ids.length, "seleccionada", "seleccionadas")),
+    ...allowed.map(([s, label, cls]) => {
+      const text = me.uploader && s === "approved" ? "Soltar" : label;
+      const b = el("button", { type: "button", class: cls }, text);
+      b.addEventListener("click", () => decideMany(ids, s, b));
+      return b;
+    }),
+    el("button", { type: "button", class: "secondary", onclick: () => (selected.clear(), renderDetail()) }, "Cancelar"),
+  );
+}
+
+async function decideMany(ids, status, button) {
+  let note;
+  if (status === "done" || status === "rejected") {
+    const n = prompt(status === "done" ? "Nota para quien lo pidió (opcional):" : "Motivo (opcional, se mostrará):", "");
+    if (n === null) return;
+    note = n || undefined;
+  }
+  button.disabled = true;
+  try {
+    const r = await call("POST", "/api/requests/status", { auth: token, body: note === undefined ? { ids, status } : { ids, status, note } });
+    selected.clear();
+    notice($("detail-msg"), r.skipped.length ? `${plural(r.changed.length, "cambiada", "cambiadas")}; ${plural(r.skipped.length, "la tiene", "las tiene")} otra persona en curso.` : `${plural(r.changed.length, "cambiada", "cambiadas")}.`, r.skipped.length === 0);
+    await openDetail(detail.type, detail.tmdb_id);
+    loadList();
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) logout();
+    notice($("detail-msg"), errText(e), false);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 /** Loads the list from the start, or the next page when `more`. */
@@ -353,7 +626,7 @@ async function loadList(more = false) {
   if (listType) params.set("type", listType);
   if (listQuery) params.set("q", listQuery);
   try {
-    const r = await call("GET", `/api/requests?${params}`, { auth: token || undefined });
+    const r = await call("GET", `/api/titles?${params}`, { auth: token || undefined });
     if (mine !== listSeq) return;
     const empty = listQuery
       ? "No hay peticiones que coincidan."
@@ -364,8 +637,8 @@ async function loadList(more = false) {
           rejected: "No hay peticiones rechazadas.",
         }[listKind];
     shown = offset + r.items.length;
-    if (more) $("list").append(...r.items.map(item));
-    else $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(item)));
+    if (more) $("list").append(...r.items.map(card));
+    else $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(card)));
     $("list-count").textContent = r.total ? `${r.total}` : "";
     $("list-more").classList.toggle("hidden", shown >= r.total);
   } catch (e) {
@@ -428,6 +701,16 @@ for (const b of document.querySelectorAll("[data-list-type]")) {
   });
 }
 $("list-more").addEventListener("click", () => loadList(true));
+$("detail-close").addEventListener("click", closeDetail);
+$("detail").addEventListener("close", () => {
+  detail = null;
+  selected.clear();
+  openSeasons.clear();
+  notice($("detail-msg"), "");
+});
+$("detail").addEventListener("click", (e) => {
+  if (e.target === $("detail")) closeDetail();
+});
 $("list-q").addEventListener("input", () => {
   clearTimeout(listTimer);
   listTimer = setTimeout(() => {

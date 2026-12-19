@@ -21,6 +21,18 @@ subidores entren con su token de Reborn desde la app. Se despliega aparte (pensa
   una subida la app lo avisa (`POST /api/uploads`): la película o los
   episodios exactos se cierran; una temporada o serie, solo cuando Reborn
   la tiene completa, y si no pasa a «En curso» de quien subió.
+- **Por título**: la lista muestra una tarjeta por película o serie (no una
+  por temporada o capítulo). Al abrirla se ve la ficha de TMDB (sinopsis,
+  géneros, nota, duración, enlaces a TMDB e IMDb; se guarda 7 días) y, en las
+  series, cada temporada con sus capítulos pedidos y su nombre. Colaboradores
+  y subidores marcan uno, varios o una temporada entera y cambian su estado a
+  la vez (`POST /api/requests/status`); el resto sigue como estaba.
+- **Lo que falta de un catálogo** (p. ej. Moria) se mantiene con
+  `node src/sync.ts DATA_DIR/requests.db Moria FALTAN.json [--dry-run]`: una
+  petición por película o capítulo; lo nuevo entra como pendiente sin votos,
+  las temporadas o series importadas antes se convierten en sus capítulos
+  (conservando quién las tenía) y lo que ya no falta se cierra. Lo pedido en
+  la web no se toca.
 - **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Crea y
   revoca los tokens de los colaboradores y puede hacer lo mismo que ellos con
   las peticiones, además de borrarlas.

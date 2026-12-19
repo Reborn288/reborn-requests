@@ -87,7 +87,7 @@
           </div>
         </div>
         <div class="row mt">
-          <input id="list-q" class="grow" maxlength="100" type="search" placeholder="Filtrar peticiones por título..." aria-label="Filtrar peticiones por título" />
+          <input id="list-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título..." aria-label="Filtrar peticiones por título" />
         </div>
         <div id="list-msg"></div>
         <div id="list" class="grid"></div>
@@ -103,6 +103,13 @@
         <div id="login-msg"></div>
       </details>
     </main>
+
+    <dialog id="detail" aria-labelledby="detail-title">
+      <div class="dialog-head"><button id="detail-close" type="button" class="secondary" aria-label="Cerrar">✕</button></div>
+      <div id="detail-body"></div>
+      <div id="detail-msg"></div>
+      <div id="detail-bar" class="bar hidden"></div>
+    </dialog>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

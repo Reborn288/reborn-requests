@@ -46,9 +46,18 @@ function fakeTmdb(): Server {
         return json(200, { title: "Blade Runner", release_date: "1982-06-25", poster_path: "/abc.jpg" });
       case "/3/movie/335984":
         return json(200, { title: "Blade Runner 2049", release_date: "2017-10-04" });
+      case "/3/tv/1399/season/2":
+        return json(200, { episodes: [{ episode_number: 1, name: "El Norte no olvida", air_date: "2012-04-01" }, { episode_number: 2, name: "Las tierras de la noche" }, { episode_number: 0 }] });
       case "/3/tv/1399":
         return json(200, {
           name: "Juego de tronos",
+          original_name: "Game of Thrones",
+          overview: "Nueve familias nobles luchan por el control de Poniente.",
+          genres: [{ id: 1, name: "Drama" }, { id: 2, name: "Sci-Fi & Fantasy" }],
+          vote_average: 8.456,
+          status: "Ended",
+          backdrop_path: "/bd.jpg",
+          external_ids: { imdb_id: "tt0944947" },
           first_air_date: "2011-04-17",
           seasons: [
             { season_number: 0, name: "Especiales", episode_count: 3 },
@@ -598,6 +607,109 @@ describe("imported missing titles and «En curso»", () => {
     assert.equal(v.body.counted, true);
     const inProgress = await req(e.base, "GET", "/api/admin/requests?status=in_progress", { auth: admin });
     assert.equal(inProgress.body.total, 1);
+  });
+});
+
+describe("titles with their seasons and episodes", () => {
+  let e: Env;
+  before(async () => (e = await start(true, fakeBase, true)));
+  after(() => stop(e));
+  const ep = (season: number, episode: number, note = "Enlace de Moria caído") => ({
+    target: { kind: "series" as const, tmdbId: 1399, season, episode },
+    info: { title: "Juego de tronos", year: 2011, poster_path: "/got.jpg" },
+    note,
+  });
+  const film = (id: number) => ({ target: { kind: "movie" as const, tmdbId: id, season: null, episode: null }, info: { title: `Película ${id}`, year: 2001, poster_path: null }, note: "Enlace de Moria caído" });
+
+  test("imported seasons become episodes; what Reborn now has closes; asked ones are left alone", async () => {
+    // the old way: a season with its gaps as text, a whole series, a film
+    e.store.importMissing("Moria", [
+      { target: { kind: "series", tmdbId: 1399, season: 2, episode: null }, info: { title: "Juego de tronos", year: 2011, poster_path: null }, note: "Faltan E01–E03" },
+      { target: { kind: "series", tmdbId: 1400, season: null, episode: null }, info: { title: "Otra", year: 2000, poster_path: null }, note: null },
+      film(5001),
+      film(5002),
+    ]);
+    const asked = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 2, episode: 3 }, from: "10.7.0.1" });
+    assert.equal(asked.status, 201);
+    const admin = await adminSession(e.base);
+    const ana = await newToken(e.base, admin, "Ana");
+    const season = e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: null })!;
+    e.store.setStatus(season.id, "in_progress", undefined, { label: "Ana", token: ana.id });
+
+    const items = [ep(2, 1), ep(2, 2), ep(2, 3), ep(1, 5), film(5001)];
+    assert.deepEqual(e.store.syncMissing("Moria", items, true), { added: 1, kept: 1, expanded: 2, closed: 2 });
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: null })?.status, "in_progress", "a dry run changes nothing");
+    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 1, kept: 1, expanded: 2, closed: 2 });
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: null }), null, "the season became its episodes");
+    const e1 = e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: 1 })!;
+    assert.equal(e1.status, "in_progress", "the episodes keep who had the season");
+    assert.equal(e1.handled_by, "Ana");
+    assert.equal(e1.note, "Enlace de Moria caído");
+    const e3 = e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: 3 })!;
+    assert.equal(e3.source, null, "the one asked on the site stays as it was");
+    assert.equal(e3.votes, 1);
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1399, season: 1, episode: 5 })?.status, "pending");
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1400, season: null, episode: null })?.status, "done");
+    assert.equal(e.store.findRequest({ kind: "movie", tmdbId: 5002, season: null, episode: null })?.status, "done");
+    assert.throws(() => e.store.syncMissing("Moria", [{ ...ep(1, 1), target: { kind: "series", tmdbId: 1, season: 1, episode: null } }]), /by episode/);
+    // again: nothing changes
+    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 0, kept: 4, expanded: 0, closed: 0 });
+  });
+
+  test("the list goes by title, and a title shows TMDB's sheet and its episodes", async () => {
+    const list = await req(e.base, "GET", "/api/titles");
+    assert.equal(list.status, 200);
+    assert.equal(list.body.total, 2);
+    const got = list.body.items[0];
+    assert.equal(got.type, "series", "the voted one first");
+    assert.equal(got.tmdb_id, 1399);
+    assert.equal(got.votes, 1);
+    assert.deepEqual(got.requests.map((r: { season: number; episode: number }) => `${r.season}x${r.episode}`), ["1x5", "2x1", "2x2", "2x3"]);
+    assert.equal(list.body.items[1].type, "movie");
+    assert.equal((await req(e.base, "GET", "/api/titles?status=in_progress")).body.items[0].requests.length, 2);
+    assert.equal((await req(e.base, "GET", "/api/titles?type=movie")).body.total, 1);
+    assert.equal((await req(e.base, "GET", "/api/titles?q=tronos")).body.total, 1);
+    assert.equal((await req(e.base, "GET", "/api/titles?status=done")).body.total, 2);
+
+    const one = await req(e.base, "GET", "/api/titles/series/1399");
+    assert.equal(one.status, 200);
+    assert.equal(one.body.requests.length, 4);
+    assert.equal(one.body.info.original_title, "Game of Thrones");
+    assert.deepEqual(one.body.info.genres, ["Drama", "Sci-Fi & Fantasy"]);
+    assert.equal(one.body.info.rating, 8.5);
+    assert.equal(one.body.info.imdb_id, "tt0944947");
+    assert.equal(one.body.info.backdrop, "https://image.tmdb.org/t/p/w780/bd.jpg");
+    assert.equal(one.body.info.seasons.length, 3);
+    // the sheet is kept: the second time TMDB is not asked
+    const before = calls.filter((c) => c === "/3/tv/1399").length;
+    await req(e.base, "GET", "/api/titles/series/1399");
+    assert.equal(calls.filter((c) => c === "/3/tv/1399").length, before);
+    const eps = await req(e.base, "GET", "/api/tv/1399/season/2");
+    assert.deepEqual(eps.body.episodes, [
+      { episode: 1, name: "El Norte no olvida", air_date: "2012-04-01" },
+      { episode: 2, name: "Las tierras de la noche", air_date: null },
+    ]);
+    // a title not on TMDB still shows its requests
+    const other = await req(e.base, "GET", "/api/titles/series/1400");
+    assert.equal(other.body.info, null);
+    assert.equal(other.body.requests.length, 1);
+  });
+
+  test("several episodes change at once; someone else's are skipped", async () => {
+    const admin = await adminSession(e.base);
+    const luis = await newToken(e.base, admin, "Luis");
+    const reqs = (await req(e.base, "GET", "/api/titles/series/1399")).body.requests as { id: number; season: number; episode: number; status: string }[];
+    const ids = reqs.map((r) => r.id);
+    assert.equal((await req(e.base, "POST", "/api/requests/status", { body: { ids, status: "in_progress" } })).status, 401);
+    assert.equal((await req(e.base, "POST", "/api/requests/status", { auth: luis.token, body: { ids: [], status: "in_progress" } })).status, 400);
+    const r = await req(e.base, "POST", "/api/requests/status", { auth: luis.token, body: { ids, status: "in_progress" } });
+    assert.equal(r.status, 200);
+    const anas = reqs.filter((x) => x.status === "in_progress").map((x) => x.id);
+    assert.deepEqual(r.body.skipped.sort(), anas.sort(), "Ana's stay with Ana");
+    assert.equal(r.body.changed.length, 2);
+    const after = (await req(e.base, "GET", "/api/titles/series/1399", { auth: luis.token })).body.requests as { mine: boolean; handled_by: string }[];
+    assert.deepEqual(after.map((x) => x.handled_by).sort(), ["Ana", "Ana", "Luis", "Luis"]);
+    assert.equal(after.filter((x) => x.mine).length, 2);
   });
 });
 
