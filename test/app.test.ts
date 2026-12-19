@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { type App, ASKS_PER_DAY, createApp, Limiter, REPORTS_PER_DAY, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { type App, ASKS_PER_DAY, createApp, Limiter, parseCatalogQuery, REPORTS_PER_DAY, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
 import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
@@ -1071,5 +1071,24 @@ describe("reports of what Reborn has", () => {
     const r = await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
     assert.equal(r.status, 429);
     assert.equal((await req(e.base, "GET", "/api/info")).body.reports, true);
+  });
+});
+
+describe("catalog searches", () => {
+  const p = parseCatalogQuery;
+  test("takes the episode, year and quality out of the title", () => {
+    assert.deepEqual(p("the bear s03e02"), { title: "the bear", season: 3, episode: 2, year: null, resolution: null });
+    assert.deepEqual(p("The.Bear.S03E02.1080p"), { title: "The Bear", season: 3, episode: 2, year: null, resolution: "1080p" });
+    assert.deepEqual(p("bear 3x02"), { title: "bear", season: 3, episode: 2, year: null, resolution: null });
+    assert.deepEqual(p("los simpson temporada 35"), { title: "los simpson", season: 35, episode: null, year: null, resolution: null });
+    assert.deepEqual(p("Breaking Bad S05"), { title: "Breaking Bad", season: 5, episode: null, year: null, resolution: null });
+    assert.deepEqual(p("dune 2021 4k"), { title: "dune", season: null, episode: null, year: 2021, resolution: "2160p" });
+    assert.deepEqual(p("Dune (1984)"), { title: "Dune", season: null, episode: null, year: 1984, resolution: null });
+  });
+  test("keeps a number that is the title", () => {
+    assert.deepEqual(p("1917"), { title: "1917", season: null, episode: null, year: null, resolution: null });
+    assert.equal(p("1917 1080p").title, "1917");
+    assert.equal(p("Superman").title, "Superman");
+    assert.equal(p("Salvar al soldado Ryan").season, null);
   });
 });

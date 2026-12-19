@@ -159,14 +159,27 @@ export class Reborn {
   }
 
   /**
-   * Searches Reborn's catalog by text (`t=search`): each version it has, at
-   * most `limit`, optionally only films or only series. Cached 10 min.
+   * Searches Reborn's catalog by title (`t=search`): each version it has, at
+   * most `limit`, optionally only films or only series. With a season (and
+   * an episode) it asks for that part of the series (`t=tvsearch`). Reborn
+   * matches the title only, so quality or year are not part of `q`.
+   * Cached 10 min.
    */
-  search(q: string, kind: "movie" | "series" | null, limit = 50): Promise<CatalogItem[]> {
-    const key = `q:${kind ?? ""}:${limit}:${q.toLowerCase()}`;
+  search(
+    q: string,
+    kind: "movie" | "series" | null,
+    limit = PAGE,
+    season: number | null = null,
+    episode: number | null = null,
+  ): Promise<CatalogItem[]> {
+    const key = `q:${kind ?? ""}:${limit}:${season ?? ""}:${episode ?? ""}:${q.toLowerCase()}`;
     return this.cached(key, async () => {
-      const params: Record<string, string> = { t: "search", q, limit: String(Math.min(limit, PAGE)) };
-      if (kind) params.cat = kind === "movie" ? "2000" : "5000";
+      const params: Record<string, string> =
+        season === null
+          ? { t: "search", q, limit: String(Math.min(limit, PAGE)) }
+          : { t: "tvsearch", q, season: String(season), limit: String(Math.min(limit, PAGE)) };
+      if (season !== null && episode !== null) params.ep = String(episode);
+      if (kind && season === null) params.cat = kind === "movie" ? "2000" : "5000";
       return parseCatalogItems(await this.get(params));
     });
   }

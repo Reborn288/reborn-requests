@@ -82,6 +82,47 @@ export const SEARCHES_PER_MINUTE = 60;
 /** Requests and votes per day and address. */
 export const ASKS_PER_DAY = 10;
 /** Reports and «a mí también» per day and address. */
+/**
+ * What a catalog search asks for: Reborn matches the title only, so an
+ * episode («S03E02», «3x02», «S03», «temporada 3»), a year and a quality
+ * («1080p», «4K») are taken out of the text and asked or filtered apart.
+ */
+export function parseCatalogQuery(q: string): {
+  title: string;
+  season: number | null;
+  episode: number | null;
+  year: number | null;
+  resolution: string | null;
+} {
+  let text = ` ${q} `;
+  let season: number | null = null;
+  let episode: number | null = null;
+  let year: number | null = null;
+  let resolution: string | null = null;
+  const take = (re: RegExp, f: (m: RegExpMatchArray) => void) => {
+    const m = text.match(re);
+    if (!m) return;
+    f(m);
+    text = text.replace(m[0], " ");
+  };
+  take(/[\s._-]S(\d{1,3})\s*E(\d{1,4})(?=[\s._-])/i, (m) => ((season = Number(m[1])), (episode = Number(m[2]))));
+  if (season === null) take(/[\s._-](\d{1,2})x(\d{1,3})(?=[\s._-])/i, (m) => ((season = Number(m[1])), (episode = Number(m[2]))));
+  if (season === null) take(/[\s._-](?:S|temporada\s*|season\s*)(\d{1,3})(?=[\s._-])/i, (m) => (season = Number(m[1])));
+  take(/[\s._-](2160p|4k|uhd|1080p|720p|576p|480p)(?=[\s._-])/i, (m) => {
+    const r = m[1].toLowerCase();
+    resolution = r === "4k" || r === "uhd" ? "2160p" : r;
+  });
+  const rest = text.replace(/[\s._-]+/g, " ").trim();
+  const y = rest.match(/(?:^|\s)\(?((?:19[2-9]|20[0-4])\d)\)?(?=\s|$)/);
+  // a year is only taken out when something else is left («1917» is a title)
+  if (y && rest.replace(y[0], " ").trim().length >= 2) {
+    year = Number(y[1]);
+    text = rest.replace(y[0], " ");
+  } else text = rest;
+  const title = text.replace(/\s+/g, " ").trim();
+  return { title: title.length >= 2 ? title : q.trim(), season, episode, year, resolution };
+}
+
 export const REPORTS_PER_DAY = 10;
 /** Reports per page of the list. */
 const REPORTS_PAGE = 40;
@@ -743,14 +784,25 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const q = (url.searchParams.get("q") ?? "").replace(/\p{Cc}/gu, "").trim();
       if ([...q].length < 2 || [...q].length > 100) throw new HttpError(400, "invalid", "the search must have 2 to 100 characters");
       const type = url.searchParams.get("type");
+      const kind = type === "movie" || type === "series" ? type : null;
+      const want = parseCatalogQuery(q);
+      const fits = (i: CatalogItem) =>
+        i.tmdb_id !== null &&
+        (want.year === null || i.year === want.year) &&
+        (want.resolution === null || i.resolution?.toLowerCase() === want.resolution);
       let items: CatalogItem[];
       try {
-        items = await reborn.search(q, type === "movie" || type === "series" ? type : null);
+        items = (await reborn.search(want.title, want.season === null ? kind : "series", undefined, want.season, want.episode)).filter(fits);
+        // a number that is part of the title («1917», «2001: una odisea…»)
+        if (items.length === 0 && want.year !== null && want.season === null) {
+          items = (await reborn.search(`${want.title} ${want.year}`, kind)).filter(
+            (i) => i.tmdb_id !== null && (want.resolution === null || i.resolution?.toLowerCase() === want.resolution),
+          );
+        }
       } catch (e) {
         console.warn("Reborn search failed:", (e as Error).message);
         throw new HttpError(502, "reborn", "Reborn's catalog did not answer; try again later");
       }
-      items = items.filter((i) => i.tmdb_id !== null);
       remember(items);
       return send(res, 200, { items });
     }
