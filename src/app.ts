@@ -41,7 +41,7 @@ import {
   type Who,
 } from "./db.ts";
 import { type CatalogItem, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
-import { backdropUrl, type Episode, posterUrl, type Season, type Sheet, Tmdb, TmdbNotFound } from "./tmdb.ts";
+import { backdropUrl, type Episode, type Hit, parseIdQuery, posterUrl, type Season, type Sheet, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
   adminPassword: string;
@@ -453,6 +453,36 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     return p;
   };
 
+  /** The TMDB ids an IMDb id stands for (cached; none when TMDB is off or fails). */
+  const imdbIds = async (imdb: string): Promise<{ movie: number[]; series: number[] }> => {
+    const key = `find:${imdb}`;
+    const hit = store.cached<{ movie: number[]; series: number[] }>(key, SHEET_TTL_S);
+    if (hit) return hit;
+    if (!tmdb.enabled) return { movie: [], series: [] };
+    try {
+      const v = await tmdbCall(() => tmdb.find(imdb));
+      store.cache(key, v);
+      return v;
+    } catch {
+      return { movie: [], series: [] };
+    }
+  };
+
+  /**
+   * The titles a search box names by id (IMDb, TMDB or a bare number), by
+   * kind; empty when it is plain text. A bare number may also be a title.
+   */
+  const idsIn = async (q: string | null | undefined): Promise<{ movie: number[]; series: number[] }> => {
+    const p = q ? parseIdQuery(q) : null;
+    if (!p) return { movie: [], series: [] };
+    if ("imdb" in p) return imdbIds(p.imdb);
+    return { movie: p.kind === "series" ? [] : [p.tmdb], series: p.kind === "movie" ? [] : [p.tmdb] };
+  };
+  const idsFor = async (q: string | null | undefined, kind?: Kind): Promise<number[]> => {
+    const ids = await idsIn(q);
+    return kind ? ids[kind] : [...new Set([...ids.movie, ...ids.series])];
+  };
+
   /** A title's TMDB sheet, from the cache or TMDB; null when TMDB is off or fails. */
   const sheetOf = async (kind: Kind, id: number): Promise<Sheet | null> => {
     const key = `sheet:${kind}:${id}`;
@@ -623,10 +653,22 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const q = (url.searchParams.get("q") ?? "").replace(/\p{Cc}/gu, "").trim();
       if ([...q].length < 2 || [...q].length > 100) throw new HttpError(400, "invalid", "the search must have 2 to 100 characters");
       if (!tmdb.enabled) throw new HttpError(503, "no_search", "title search is not available");
+      // an IMDb or TMDB id (or link) finds that title; a bare number may also be a title («1917»)
+      const asId = parseIdQuery(q);
+      let byId: Hit[] = [];
+      if (asId) {
+        const ids = (await idsIn(q))[kind].slice(0, 5);
+        const sheets = await Promise.all(ids.map((id) => sheetOf(kind, id).catch(() => null)));
+        byId = sheets.flatMap((sh, i) =>
+          sh?.title ? [{ tmdb_id: ids[i]!, title: sh.title, original_title: sh.original_title, year: sh.year, poster_path: sh.poster_path }] : [],
+        );
+      }
       const key = `${kind}:${q.toLowerCase()}`;
       let hits: Awaited<ReturnType<Tmdb["search"]>>;
       const c = cache.get(key);
-      if (c && Date.now() - c.at <= SEARCH_TTL_MS) {
+      if (asId && !("bare" in asId && asId.bare)) {
+        hits = [];
+      } else if (c && Date.now() - c.at <= SEARCH_TTL_MS) {
         hits = c.hits;
       } else {
         let p = searchInflight.get(key);
@@ -644,6 +686,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
         }
         hits = await p;
       }
+      hits = [...byId, ...hits.filter((h) => !byId.some((b) => b.tmdb_id === h.tmdb_id))];
       const marks = store.marks(kind, hits.map((h) => h.tmdb_id));
       return send(res, 200, {
         results: hits.map((h) => ({
@@ -689,10 +732,12 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const me = req.headers.authorization ? collaborator(req) : undefined;
       const type = url.searchParams.get("type");
       const offset = Number(url.searchParams.get("offset") ?? 0);
+      const kindOf = type === "movie" || type === "series" ? type : undefined;
       const { items, total } = store.listTitles({
         statuses: statusesOf(url.searchParams.get("status")),
-        kind: type === "movie" || type === "series" ? type : undefined,
+        kind: kindOf,
         q: url.searchParams.get("q") ?? undefined,
+        qIds: await idsFor(url.searchParams.get("q"), kindOf),
         limit: TITLES_PAGE,
         offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
       });
@@ -745,11 +790,13 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       if (tmdbIds && (tmdbIds.length === 0 || tmdbIds.length > 200 || tmdbIds.some((n) => !Number.isInteger(n) || n <= 0))) {
         throw new HttpError(400, "invalid", "1 to 200 TMDB ids");
       }
+      const kindOf = type === "movie" || type === "series" ? type : undefined;
       const { items, total } = store.listRequests({
         statuses,
-        kind: type === "movie" || type === "series" ? type : undefined,
+        kind: kindOf,
         tmdbIds,
         q: url.searchParams.get("q") ?? undefined,
+        qIds: await idsFor(url.searchParams.get("q"), kindOf),
         limit: tmdbIds ? 500 : 200,
         offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
       });
@@ -797,7 +844,21 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
         (want.resolution === null || i.resolution?.toLowerCase() === want.resolution);
       let items: CatalogItem[];
       try {
+        // by id (IMDb, TMDB, or a number that may also be a title): that title's versions
+        const asId = parseIdQuery(q);
+        const ids = asId ? await idsIn(q) : { movie: [], series: [] };
+        const byId = (
+          await Promise.all([
+            ...(kind === "series" ? [] : ids.movie.slice(0, 3).map((id) => reborn.byTmdb("movie", id))),
+            ...(kind === "movie" ? [] : ids.series.slice(0, 3).map((id) => reborn.byTmdb("series", id))),
+          ])
+        ).flat();
+        if (asId && !("bare" in asId && asId.bare)) {
+          remember(byId);
+          return send(res, 200, { items: byId.filter((i) => i.tmdb_id !== null) });
+        }
         items = (await reborn.search(want.title, want.season === null ? kind : "series", undefined, want.season, want.episode)).filter(fits);
+        items = [...byId.filter((i) => i.tmdb_id !== null), ...items.filter((i) => !byId.some((b) => b.id === i.id))];
         // a number that is part of the title («1917», «2001: una odisea…»)
         if (items.length === 0 && want.year !== null && want.season === null) {
           items = (await reborn.search(`${want.title} ${want.year}`, kind)).filter(
@@ -816,11 +877,13 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
       const type = url.searchParams.get("type");
       const offset = Number(url.searchParams.get("offset") ?? 0);
       const tmdb = url.searchParams.get("tmdb");
+      const kindOf = type === "movie" || type === "series" ? type : undefined;
       const { items, total } = store.listReports({
         statuses: reportStatusesOf(url.searchParams.get("status")),
-        kind: type === "movie" || type === "series" ? type : undefined,
+        kind: kindOf,
         tmdbId: tmdb === null ? undefined : parseId(tmdb),
         q: url.searchParams.get("q") ?? undefined,
+        qIds: await idsFor(url.searchParams.get("q"), kindOf),
         limit: REPORTS_PAGE,
         offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
       });

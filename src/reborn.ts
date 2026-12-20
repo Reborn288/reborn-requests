@@ -184,6 +184,21 @@ export class Reborn {
     });
   }
 
+  /**
+   * Every version Reborn has of one title, by its TMDB id (a series: optionally
+   * one season or episode), at most `limit`. Cached 10 min.
+   */
+  byTmdb(kind: "movie" | "series", id: number, season: number | null = null, episode: number | null = null, limit = PAGE): Promise<CatalogItem[]> {
+    const key = `id:${kind}:${id}:${limit}:${season ?? ""}:${episode ?? ""}`;
+    return this.cached(key, async () => {
+      const params: Record<string, string> =
+        kind === "movie" ? { t: "movie", tmdbid: String(id), limit: String(Math.min(limit, PAGE)) } : { t: "tvsearch", tmdbid: String(id), limit: String(Math.min(limit, PAGE)) };
+      if (kind === "series" && season !== null) params.season = String(season);
+      if (kind === "series" && season !== null && episode !== null) params.ep = String(episode);
+      return parseCatalogItems(await this.get(params));
+    });
+  }
+
   /** Every season and episode Reborn has of a series. */
   series(id: number): Promise<SeriesHave> {
     return this.cached(`s:${id}`, async () => {

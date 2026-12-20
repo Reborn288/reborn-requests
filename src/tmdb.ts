@@ -65,6 +65,25 @@ function yearOf(d: unknown): number | null {
   return Number.isInteger(y) && y >= 1870 && y <= 2200 ? y : null;
 }
 
+/**
+ * An id typed in a search box: an IMDb id («tt0133093» or an IMDb link), a
+ * TMDB id («tmdb:603» or a TMDB link), or a bare number (a TMDB id, or part
+ * of a title like «1917»).
+ */
+export type IdQuery = { imdb: string } | { tmdb: number; kind: Kind | null; bare: boolean };
+
+export function parseIdQuery(q: string): IdQuery | null {
+  const t = q.trim();
+  const imdb = t.match(/^(?:https?:\/\/(?:www\.|m\.)?imdb\.com\/(?:[a-z-]+\/)?title\/)?(tt\d{1,10})\/?(?:[?#].*)?$/i);
+  if (imdb) return { imdb: imdb[1]!.toLowerCase() };
+  const link = t.match(/^https?:\/\/(?:www\.)?themoviedb\.org\/(movie|tv)\/(\d{1,9})(?:[-/?#].*)?$/i);
+  if (link) return { tmdb: Number(link[2]), kind: link[1]!.toLowerCase() === "movie" ? "movie" : "series", bare: false };
+  const tag = t.match(/^tmdb\s*[:#]?\s*(\d{1,9})$/i);
+  if (tag && Number(tag[1]) > 0) return { tmdb: Number(tag[1]), kind: null, bare: false };
+  if (/^\d{1,9}$/.test(t) && Number(t) > 0) return { tmdb: Number(t), kind: null, bare: true };
+  return null;
+}
+
 export class Tmdb {
   cfg: TmdbConfig;
 
@@ -111,6 +130,17 @@ export class Tmdb {
       if (out.length >= 20) break;
     }
     return out;
+  }
+
+  /** The TMDB ids of the films and series with this IMDb id. */
+  async find(imdb: string): Promise<{ movie: number[]; series: number[] }> {
+    const v = await this.get(`/find/${encodeURIComponent(imdb)}`, { external_source: "imdb_id" });
+    const ids = (list: unknown) =>
+      (Array.isArray(list) ? (list as Record<string, unknown>[]) : [])
+        .map((it) => Number(it.id))
+        .filter((id) => Number.isInteger(id) && id > 0 && id <= 99_999_999)
+        .slice(0, 5);
+    return { movie: ids(v.movie_results), series: ids(v.tv_results) };
   }
 
   /** Seasons of a series with their episode counts (specials, season 0, last). */

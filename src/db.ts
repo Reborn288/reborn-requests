@@ -398,6 +398,27 @@ export function checkTarget(t: Target) {
   if (t.episode !== null && (!Number.isInteger(t.episode) || t.episode < 1 || t.episode > 5000)) throw new InvalidError("invalid episode");
 }
 
+/**
+ * Adds a search to a list query: the text (`likes` placeholders in `text`, each
+ * given the same pattern) or, when the search is an id, those TMDB ids.
+ */
+function textOrIds(where: string[], args: (string | number)[], text: string, likes: number, q: string | undefined, ids: number[] | undefined) {
+  const t = cleanText(q, 100);
+  const good = (ids ?? []).filter((n) => Number.isInteger(n) && n > 0).slice(0, 20);
+  if (!t && good.length === 0) return;
+  const parts: string[] = [];
+  if (t) {
+    parts.push(text);
+    const like = `%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    for (let i = 0; i < likes; i++) args.push(like);
+  }
+  if (good.length) {
+    parts.push(`tmdb_id IN (${good.map(() => "?").join(",")})`);
+    args.push(...good);
+  }
+  where.push(`(${parts.join(" OR ")})`);
+}
+
 export class Store {
   db: DatabaseSync;
 
@@ -579,7 +600,7 @@ export class Store {
    * Requests in the given statuses, most voted first; optionally only some
    * TMDB ids or titles containing `q`.
    */
-  listRequests(f: { statuses: Status[]; kind?: Kind; tmdbIds?: number[]; q?: string; limit?: number; offset?: number; max?: number }): {
+  listRequests(f: { statuses: Status[]; kind?: Kind; tmdbIds?: number[]; q?: string; qIds?: number[]; limit?: number; offset?: number; max?: number }): {
     items: RequestRow[];
     total: number;
   } {
@@ -594,11 +615,7 @@ export class Store {
       where.push(`tmdb_id IN (${ids.map(() => "?").join(",")})`);
       args.push(...ids);
     }
-    const q = cleanText(f.q, 100);
-    if (q) {
-      where.push("title LIKE ? ESCAPE '\\'");
-      args.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-    }
+    textOrIds(where, args, "title LIKE ? ESCAPE '\\'", 1, f.q, f.qIds);
     const w = where.join(" AND ");
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE ${w}`).get(...args) as { n: number }).n);
     const order = statuses.length === 1 && statuses[0] === "done" ? "updated_at DESC" : "votes DESC, created_at DESC";
@@ -706,7 +723,7 @@ export class Store {
    * given statuses, most voted first («done»: last closed first). Each title
    * comes with those requests, by season and episode.
    */
-  listTitles(f: { statuses: Status[]; kind?: Kind; q?: string; limit?: number; offset?: number }): {
+  listTitles(f: { statuses: Status[]; kind?: Kind; q?: string; qIds?: number[]; limit?: number; offset?: number }): {
     items: { kind: Kind; tmdb_id: number; requests: RequestRow[] }[];
     total: number;
   } {
@@ -715,11 +732,7 @@ export class Store {
     const where = [`status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
     const args: (string | number)[] = [];
     if (f.kind) where.push(`kind = '${f.kind === "series" ? "series" : "movie"}'`);
-    const q = cleanText(f.q, 100);
-    if (q) {
-      where.push("title LIKE ? ESCAPE '\\'");
-      args.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-    }
+    textOrIds(where, args, "title LIKE ? ESCAPE '\\'", 1, f.q, f.qIds);
     const w = where.join(" AND ");
     const total = Number(
       (this.db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM requests WHERE ${w} GROUP BY kind, tmdb_id)`).get(...args) as { n: number }).n,
@@ -1040,7 +1053,7 @@ export class Store {
    * last closed first; optionally only one kind, a title containing `q` or
    * one TMDB title.
    */
-  listReports(f: { statuses: ReportStatus[]; kind?: Kind; q?: string; tmdbId?: number; limit?: number; offset?: number }): {
+  listReports(f: { statuses: ReportStatus[]; kind?: Kind; q?: string; qIds?: number[]; tmdbId?: number; limit?: number; offset?: number }): {
     items: ReportRow[];
     total: number;
   } {
@@ -1053,12 +1066,7 @@ export class Store {
       where.push("tmdb_id = ?");
       args.push(f.tmdbId);
     }
-    const q = cleanText(f.q, 100);
-    if (q) {
-      where.push("(title LIKE ? ESCAPE '\\' OR release LIKE ? ESCAPE '\\')");
-      const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      args.push(like, like);
-    }
+    textOrIds(where, args, "title LIKE ? ESCAPE '\\' OR release LIKE ? ESCAPE '\\'", 2, f.q, f.qIds);
     const w = where.join(" AND ");
     const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM reports WHERE ${w}`).get(...args) as { n: number }).n);
     const closed = statuses.every((s) => !REPORT_ACTIVE.includes(s));

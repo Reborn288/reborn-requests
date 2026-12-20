@@ -32,7 +32,7 @@
           </div>
         </div>
         <div id="search-box" class="ac hidden">
-          <input id="q" maxlength="100" placeholder="Escribe un título, p. ej. Blade Runner" aria-label="Buscar por título" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false" />
+          <input id="q" maxlength="100" placeholder="Escribe un título, p. ej. Blade Runner, o su id de IMDb (tt…) o TMDB" aria-label="Buscar por título o id" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false" />
           <ul id="suggest" class="suggest hidden" role="listbox"></ul>
         </div>
         <form id="link-form" class="hidden">
@@ -94,7 +94,7 @@
           </div>
         </div>
         <div class="row mt">
-          <input id="list-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título..." aria-label="Filtrar peticiones por título" />
+          <input id="list-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título o id de TMDB o IMDb…" aria-label="Filtrar peticiones por título o id" />
         </div>
         <div id="list-msg"></div>
         <div id="list" class="grid"></div>
@@ -114,7 +114,7 @@
           </div>
         </div>
         <div id="r-search-box" class="ac">
-          <input id="rq" maxlength="100" placeholder="Busca en el catálogo de Reborn: título, año, S01E02, 1080p…" aria-label="Buscar en el catálogo de Reborn" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
+          <input id="rq" maxlength="100" placeholder="Busca en el catálogo de Reborn: título, año, S01E02, 1080p, o id de TMDB o IMDb…" aria-label="Buscar en el catálogo de Reborn" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
           <ul id="r-suggest" class="suggest catalog hidden" role="listbox"></ul>
         </div>
         <p id="r-no-catalog" class="muted small hidden">El buscador del catálogo no está disponible ahora mismo, pero puedes reportarlo sin título.</p>
@@ -163,7 +163,7 @@
           </div>
         </div>
         <div class="row mt">
-          <input id="r-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título o versión..." aria-label="Filtrar reportes" />
+          <input id="r-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título, versión o id de TMDB o IMDb…" aria-label="Filtrar reportes" />
         </div>
         <div id="r-list-msg"></div>
         <ul id="r-list" class="list reports"></ul>
