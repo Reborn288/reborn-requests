@@ -30,6 +30,7 @@ const ACTIONS = [
   ["in_progress", "En curso", ""],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
+  ["check_id", "Revisar id", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
 

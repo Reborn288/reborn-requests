@@ -95,6 +95,8 @@ async function ask(k, id, season, episode, button) {
         ? "Ya está hecha."
         : s === "rejected"
           ? "Esa petición no se aceptó."
+          : s === "check_id"
+            ? "Reborn parece tenerla ya con otra id: está en «Revisar id»."
           : r.counted
             ? "Voto añadido a una petición que ya existía."
             : "Ya la habías votado hoy.";
@@ -258,6 +260,8 @@ function showPickStatus() {
         ? chip("Ya está hecha", "good")
         : h.status === "rejected"
           ? chip("Se pidió y no se aceptó", "bad")
+          : h.status === "check_id"
+            ? chip("Reborn parece tenerla con otra id: está en «Revisar id»", "info")
           : h.status
             ? chip("Ya está pedida: tu petición suma un voto", "info")
             : h.kind === "series" && h.src.in_reborn
@@ -284,10 +288,13 @@ const DECISIONS = [
   ["in_progress", "En curso", ""],
   ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
+  ["check_id", "Revisar id", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
-const UPLOADER_ALLOWED = new Set(["in_progress", "pending", "done"]);
+const UPLOADER_ALLOWED = new Set(["in_progress", "pending", "done", "check_id"]);
 const OPEN_STATUSES = new Set(["pending", "in_progress"]);
+/** Shown in a title without «ver cerradas»: open, or waiting for its id to be checked. */
+const SHOWN_STATUSES = new Set([...OPEN_STATUSES, "check_id"]);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const seasonName = (s) => (s === 0 ? "Especiales" : `Temporada ${s}`);
 
@@ -323,10 +330,12 @@ function whoLines(x) {
     x.nick ? `pedida por ${x.nick}` : null,
     x.source ? `falta respecto a ${x.source}` : null,
     x.handled_by && x.status !== "pending"
-      ? `${{ in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
+      ? `${{ in_progress: "en curso por", done: "hecha", rejected: "rechazada", check_id: "marcada para revisar la id" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
       : x.status === "done"
         ? "hecha (ya en Reborn)"
-        : null,
+        : x.status === "check_id"
+          ? "Reborn ya tiene este fichero con otra id: no hace falta subirlo"
+          : null,
   ].filter(Boolean);
 }
 
@@ -588,16 +597,16 @@ function seasonBlock(g, season, rows, commonNote, wholeSeries) {
   if (openSeasons.has(season)) box.open = true;
   return box;
 }
-const STATUS_SHORT = { pending: "pendientes", in_progress: "en curso", done: "hechas", rejected: "no aceptadas" };
-const STATUS_TONE = { pending: "warn", in_progress: "accent", done: "good", rejected: "bad" };
+const STATUS_SHORT = { pending: "pendientes", in_progress: "en curso", check_id: "revisar id", done: "hechas", rejected: "no aceptadas" };
+const STATUS_TONE = { pending: "warn", in_progress: "accent", check_id: "info", done: "good", rejected: "bad" };
 /** Seasons left open in the dialog (kept across reloads of the same title). */
 const openSeasons = new Set();
 
 function renderDetail() {
   const g = detail;
   if (!g) return;
-  const rows = g.requests.filter((r) => showClosed || OPEN_STATUSES.has(r.status));
-  const closedN = g.requests.length - g.requests.filter((r) => OPEN_STATUSES.has(r.status)).length;
+  const rows = g.requests.filter((r) => showClosed || SHOWN_STATUSES.has(r.status));
+  const closedN = g.requests.length - g.requests.filter((r) => SHOWN_STATUSES.has(r.status)).length;
   const noteCount = new Map();
   for (const r of rows) if (r.note) noteCount.set(r.note, (noteCount.get(r.note) ?? 0) + 1);
   const commonNote = rows.length > 1 ? [...noteCount].sort((a, b) => b[1] - a[1])[0]?.[0] : undefined;
@@ -698,6 +707,7 @@ async function loadList(more = false) {
           open: "Todavía no hay peticiones.",
           in_progress: "No hay peticiones en curso.",
           done: "Todavía no hay nada hecho.",
+          check_id: "No hay nada pendiente de revisar la id.",
           rejected: "No hay peticiones rechazadas.",
         }[listKind];
     shown = offset + r.items.length;
