@@ -5,10 +5,27 @@ import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 export type Kind = "movie" | "series";
-export type Status = "pending" | "in_progress" | "rejected" | "done";
-export const STATUSES: readonly Status[] = ["pending", "in_progress", "rejected", "done"];
+/**
+ * «check_id» («Revisar id»): imported as missing from a catalog, but the
+ * catalog's file is one Reborn already has under another TMDB id or
+ * numbering. Nothing has to be uploaded; someone has to decide which id is
+ * right. It is not open (no votes, not in «Abiertas», not taken for upload).
+ */
+export type Status = "pending" | "in_progress" | "check_id" | "rejected" | "done";
+export const STATUSES: readonly Status[] = ["pending", "in_progress", "check_id", "rejected", "done"];
 /** Still open: anyone may vote, a collaborator may take it. */
 export const OPEN: readonly Status[] = ["pending", "in_progress"];
+/** Not finished: open, or waiting for its id to be checked (closed when Reborn has it). */
+export const UNFINISHED: readonly Status[] = [...OPEN, "check_id"];
+
+/**
+ * Whether a catalog's note says Reborn already has that file under another
+ * id («El enlace de Moria es el mismo fichero que Reborn tiene como serie
+ * TMDB 42444 T7E1: revisar», «Está completa en Reborn (TMDB 224024)»).
+ */
+export function otherIdNote(note: string | null | undefined): boolean {
+  return !!note && /mismo fichero que Reborn tiene|completa en Reborn \(TMDB \d+/i.test(note);
+}
 
 /** Stored in `season` for a film or a whole series, and in `episode` for a whole season. */
 const WHOLE = -1;
@@ -130,6 +147,41 @@ const MIGRATIONS = [
    );
    CREATE INDEX IF NOT EXISTS reports_status ON reports(status, votes DESC);
    CREATE INDEX IF NOT EXISTS reports_title ON reports(kind, tmdb_id, season, episode, reason, release_id);`,
+  // «Revisar id» (check_id): imported as missing, but Reborn has the same file
+  // under another id. The CHECK gains it (table rebuilt) and the pending
+  // imported requests whose note says so move to it.
+  `CREATE TABLE requests2 (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
+     tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
+     season INTEGER NOT NULL DEFAULT -1,
+     episode INTEGER NOT NULL DEFAULT -1,
+     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','in_progress','check_id','rejected','done')),
+     votes INTEGER NOT NULL DEFAULT 1,
+     nick TEXT,
+     title TEXT,
+     year INTEGER,
+     poster_path TEXT,
+     note TEXT,
+     handled_by TEXT,
+     handled_by_token INTEGER REFERENCES tokens(id) ON DELETE SET NULL,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     source TEXT,
+     handled_by_worker TEXT,
+     UNIQUE (kind, tmdb_id, season, episode)
+   );
+   INSERT INTO requests2 (id, kind, tmdb_id, season, episode, status, votes, nick, title, year, poster_path, note,
+       handled_by, handled_by_token, created_at, updated_at, source, handled_by_worker)
+     SELECT id, kind, tmdb_id, season, episode, status, votes, nick, title, year, poster_path, note,
+       handled_by, handled_by_token, created_at, updated_at, source, handled_by_worker FROM requests;
+   DROP TABLE requests;
+   ALTER TABLE requests2 RENAME TO requests;
+   CREATE INDEX requests_status ON requests(status, votes DESC);
+   CREATE INDEX requests_title ON requests(kind, tmdb_id, status);
+   UPDATE requests SET status = 'check_id'
+     WHERE status = 'pending' AND source IS NOT NULL
+       AND (note LIKE '%mismo fichero que Reborn tiene%' OR note LIKE '%completa en Reborn (TMDB %');`,
 ];
 
 export type ReportReason = "unavailable" | "wrong" | "advert" | "audio" | "subtitles" | "quality" | "other";
@@ -595,13 +647,14 @@ export class Store {
   }
 
   /**
-   * Marks an open request as done because Reborn has it now. With `by`, it
+   * Marks an open request (or one waiting for its id to be checked) as done
+   * because Reborn has it now. With `by`, it
    * is recorded as theirs (an upload); without, whoever had it keeps it.
    * Returns false when it was not open.
    */
   closeDone(id: number, by?: Who): boolean {
     const t = now();
-    const open = OPEN.map((s) => `'${s}'`).join(",");
+    const open = UNFINISHED.map((s) => `'${s}'`).join(",");
     const r = by
       ? this.db
           .prepare(`UPDATE requests SET status = 'done', handled_by = ?, handled_by_token = ?, handled_by_worker = ?, updated_at = ? WHERE id = ? AND status IN (${open})`)
@@ -799,9 +852,9 @@ export class Store {
    */
   syncMissing(
     source: string,
-    items: { target: Target; info: Info; note: string | null }[],
+    items: { target: Target; info: Info; note: string | null; otherId?: boolean }[],
     dryRun = false,
-  ): { added: number; kept: number; expanded: number; closed: number } {
+  ): { added: number; kept: number; expanded: number; closed: number; checkId: number } {
     const tag = cleanText(source, MAX_LABEL);
     if (!tag) throw new InvalidError("source required");
     for (const it of items) checkTarget(it.target);
@@ -821,7 +874,9 @@ export class Store {
       }
     }
     const t = now();
-    const out = { added: 0, kept: 0, expanded: 0, closed: 0 };
+    const out = { added: 0, kept: 0, expanded: 0, closed: 0, checkId: 0 };
+    // missing, or (by the catalog's word or its note) in Reborn under another id
+    const fresh = (it: (typeof items)[number]): Status => ((it.otherId ?? otherIdNote(it.note)) ? "check_id" : "pending");
     const ins = this.db.prepare(
       `INSERT OR IGNORE INTO requests (kind, tmdb_id, season, episode, status, votes, title, year, poster_path, note, source,
          handled_by, handled_by_token, handled_by_worker, created_at, updated_at)
@@ -830,6 +885,7 @@ export class Store {
     const insert = (it: (typeof items)[number], status: Status, from: RequestRow | null) => {
       const g = it.target;
       if (dryRun) return this.findRequest(g) ? 0 : 1;
+      if (status === "check_id" && !this.findRequest(g)) out.checkId++;
       return Number(
         ins.run(
           g.kind, g.tmdbId, g.season ?? WHOLE, g.episode ?? WHOLE, status,
@@ -844,7 +900,7 @@ export class Store {
       const seen = new Set<string>();
       for (const r of existing) {
         const k = key(r.kind, r.tmdb_id, r.season ?? WHOLE, r.episode ?? WHOLE);
-        const open = OPEN.includes(r.status);
+        const open = UNFINISHED.includes(r.status);
         const grouped = r.kind === "series" && (r.season === null || r.episode === null);
         if (!grouped) {
           const it = want.get(k);
@@ -852,6 +908,12 @@ export class Store {
             seen.add(k);
             out.kept++;
             if (!dryRun) this.db.prepare("UPDATE requests SET note = ?, updated_at = ? WHERE id = ? AND note IS NOT ?").run(cleanText(it.note, MAX_NOTE), t, r.id, cleanText(it.note, MAX_NOTE));
+            // «Revisar id» follows the catalog: in, or back to pending when it is really missing
+            const next = fresh(it);
+            if ((r.status === "pending" && next === "check_id") || (r.status === "check_id" && next === "pending")) {
+              if (next === "check_id") out.checkId++;
+              if (!dryRun) this.db.prepare("UPDATE requests SET status = ?, updated_at = ? WHERE id = ?").run(next, t, r.id);
+            }
           } else if (open) {
             out.closed++;
             if (!dryRun) this.closeDone(r.id);
@@ -870,13 +932,13 @@ export class Store {
           const ek = key("series", it.target.tmdbId, it.target.season!, it.target.episode!);
           if (seen.has(ek)) continue;
           seen.add(ek);
-          out.expanded += insert(it, r.status, r);
+          out.expanded += insert(it, r.status === "in_progress" ? "in_progress" : fresh(it), r);
         }
         if (!dryRun) this.db.prepare("DELETE FROM requests WHERE id = ?").run(r.id);
       }
       for (const [k, it] of want) {
         if (seen.has(k)) continue;
-        out.added += insert(it, "pending", null);
+        out.added += insert(it, fresh(it), null);
       }
       if (dryRun) this.db.exec("ROLLBACK");
       else this.db.exec("COMMIT");

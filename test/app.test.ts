@@ -652,9 +652,9 @@ describe("titles with their seasons and episodes", () => {
     e.store.setStatus(season.id, "in_progress", undefined, { label: "Ana", token: ana.id });
 
     const items = [ep(2, 1), ep(2, 2), ep(2, 3), ep(1, 5), film(5001)];
-    assert.deepEqual(e.store.syncMissing("Moria", items, true), { added: 1, kept: 1, expanded: 2, closed: 2 });
+    assert.deepEqual(e.store.syncMissing("Moria", items, true), { added: 1, kept: 1, expanded: 2, closed: 2, checkId: 0 });
     assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: null })?.status, "in_progress", "a dry run changes nothing");
-    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 1, kept: 1, expanded: 2, closed: 2 });
+    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 1, kept: 1, expanded: 2, closed: 2, checkId: 0 });
     assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: null }), null, "the season became its episodes");
     const e1 = e.store.findRequest({ kind: "series", tmdbId: 1399, season: 2, episode: 1 })!;
     assert.equal(e1.status, "in_progress", "the episodes keep who had the season");
@@ -668,7 +668,7 @@ describe("titles with their seasons and episodes", () => {
     assert.equal(e.store.findRequest({ kind: "movie", tmdbId: 5002, season: null, episode: null })?.status, "done");
     assert.throws(() => e.store.syncMissing("Moria", [{ ...ep(1, 1), target: { kind: "series", tmdbId: 1, season: 1, episode: null } }]), /by episode/);
     // again: nothing changes
-    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 0, kept: 4, expanded: 0, closed: 0 });
+    assert.deepEqual(e.store.syncMissing("Moria", items), { added: 0, kept: 4, expanded: 0, closed: 0, checkId: 0 });
   });
 
   test("the list goes by title, and a title shows TMDB's sheet and its episodes", async () => {
@@ -754,6 +754,40 @@ describe("titles with their seasons and episodes", () => {
     const s = await set({ ids: [], status: "in_progress", tmdb_id: 1502, episodes: [{ season: 3, episode: 1 }, { season: 4, episode: 1 }] });
     assert.equal(s.body.changed.length, 1);
     assert.equal(e.store.findRequest({ kind: "series", tmdbId: 1502, season: 4, episode: 1 }), null);
+  });
+
+  test("what Reborn has under another id goes to «Revisar id», not to the open list", async () => {
+    const other = "El enlace de Moria es el mismo fichero que Reborn tiene como serie TMDB 42444 T7E1: revisar";
+    const items = [
+      { ...ep(1, 1, other), target: { kind: "series" as const, tmdbId: 61389, season: 1, episode: 1 } },
+      { ...ep(1, 2), target: { kind: "series" as const, tmdbId: 61389, season: 1, episode: 2 } },
+      { ...film(5101), otherId: true },
+    ];
+    assert.deepEqual(e.store.syncMissing("Check", items), { added: 3, kept: 0, expanded: 0, closed: 0, checkId: 2 });
+    const e1 = e.store.findRequest({ kind: "series", tmdbId: 61389, season: 1, episode: 1 })!;
+    assert.equal(e1.status, "check_id");
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 61389, season: 1, episode: 2 })!.status, "pending");
+    assert.equal(e.store.findRequest({ kind: "movie", tmdbId: 5101, season: null, episode: null })!.status, "check_id", "the catalog may say so itself");
+
+    // «Abiertas» leaves them out; «Revisar id» lists them
+    const open = await req(e.base, "GET", "/api/titles?type=series&q=Juego");
+    const g = open.body.items.find((x: { tmdb_id: number }) => x.tmdb_id === 61389);
+    assert.deepEqual(g.requests.map((r: { status: string }) => r.status), ["pending"]);
+    const check = await req(e.base, "GET", "/api/titles?status=check_id");
+    assert.deepEqual(check.body.items.map((x: { tmdb_id: number }) => x.tmdb_id).sort(), [5101, 61389]);
+    // no votes: it is not open
+    const voted = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 61389, season: 1, episode: 1 }, from: "10.7.0.9" });
+    assert.equal(voted.body.request.status, "check_id");
+    assert.equal(voted.body.counted, false);
+
+    // the catalog changes its mind: really missing again, or another id after all
+    const again = [{ ...items[0]!, note: "Enlace de Moria caído" }, { ...items[1]!, note: other }, items[2]!];
+    assert.deepEqual(e.store.syncMissing("Check", again), { added: 0, kept: 3, expanded: 0, closed: 0, checkId: 1 });
+    assert.equal(e.store.getRequest(e1.id)!.status, "pending");
+    assert.equal(e.store.findRequest({ kind: "series", tmdbId: 61389, season: 1, episode: 2 })!.status, "check_id");
+    // no longer in the catalog's list: Reborn has it, closed like an open one
+    assert.deepEqual(e.store.syncMissing("Check", again.slice(0, 2)), { added: 0, kept: 2, expanded: 0, closed: 1, checkId: 0 });
+    assert.equal(e.store.findRequest({ kind: "movie", tmdbId: 5101, season: null, episode: null })!.status, "done");
   });
 });
 
@@ -908,6 +942,24 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
       assert.equal(x.handled_by_token, null);
     }
     again.close();
+    // «Revisar id»: imported pending ones whose note says Reborn has the file under another id
+    const db2 = new DatabaseSync(path);
+    db2.exec(`INSERT INTO requests (kind, tmdb_id, season, episode, status, votes, title, note, source, created_at, updated_at) VALUES
+        ('series', 61389, 1, 1, 'pending', 0, 'Lienzo', 'El enlace de Moria es el mismo fichero que Reborn tiene como serie TMDB 42444 T7E1: revisar', 'Moria', 1, 1),
+        ('series', 279319, 1, -1, 'pending', 0, 'Max', 'Está completa en Reborn (TMDB 224024)', 'Moria', 1, 1),
+        ('movie', 80, -1, -1, 'pending', 0, 'Caído', 'Enlace de Moria caído', 'Moria', 1, 1),
+        ('movie', 81, -1, -1, 'done', 0, 'Hecha', 'El enlace de Moria es el mismo fichero que Reborn tiene como película TMDB 9: revisar', 'Moria', 1, 1);
+      PRAGMA user_version = 6;`);
+    db2.close();
+    const third = new Store(path);
+    const st = (kind: "movie" | "series", tmdbId: number, season: number | null, episode: number | null) => third.findRequest({ kind, tmdbId, season, episode })!.status;
+    assert.equal(st("series", 61389, 1, 1), "check_id");
+    assert.equal(st("series", 279319, 1, null), "check_id");
+    assert.equal(st("movie", 80, null, null), "pending", "really missing stays pending");
+    assert.equal(st("movie", 81, null, null), "done", "closed ones stay closed");
+    assert.equal(st("movie", 79, null, null), "pending", "the rest is kept");
+    assert.equal(third.listTokens()[0]!.label, "Luis");
+    third.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -24,6 +24,7 @@ import {
   InvalidError,
   NotFoundError,
   OPEN,
+  UNFINISHED,
   REPORT_ACTIVE,
   REPORT_REASONS,
   REPORT_STATUSES,
@@ -53,8 +54,11 @@ export interface Config {
 /** The HTTP server plus the periodic check, which tests run by hand. */
 export type App = Server & { sweep(): Promise<number> };
 
-/** Statuses an uploader may set: take it, let it go (back to pending), or say it is done. */
-const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "pending", "done"];
+/**
+ * Statuses an uploader may set: take it, let it go (back to pending), say it
+ * is done, or that Reborn has it under another id («Revisar id»).
+ */
+const UPLOADER_STATUSES: readonly Status[] = ["in_progress", "pending", "done", "check_id"];
 /**
  * A status from a client. «approved» («Aceptada») no longer exists: apps
  * before 0.1.45 let a request go with it, so it means pending.
@@ -334,7 +338,7 @@ function parseReportStatus(v: unknown): ReportStatus {
 
 /** Which statuses a list name means. */
 function statusesOf(which: string | null): Status[] {
-  return which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : which === "in_progress" ? ["in_progress"] : [...OPEN];
+  return which === "done" || which === "rejected" || which === "in_progress" || which === "check_id" ? [which] : [...OPEN];
 }
 
 export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Reborn({ apiBase: null, timeoutMs: 5000 })): App {
@@ -533,7 +537,8 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Re
     reborn.forget(kind, tmdbId);
     const closed: number[] = [];
     const taken: number[] = [];
-    const open = store.listRequests({ statuses: [...OPEN], kind, tmdbIds: [tmdbId], limit: 20_000, max: 20_000 }).items;
+    // «Revisar id» too: an upload with this id settles it
+    const open = store.listRequests({ statuses: [...UNFINISHED], kind, tmdbIds: [tmdbId], limit: 20_000, max: 20_000 }).items;
     for (const r of open) {
       let exact: boolean;
       if (kind === "movie") exact = true;

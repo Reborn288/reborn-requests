@@ -7,7 +7,9 @@
 //
 // FILE.json: [{ "type": "movie"|"series", "tmdb_id": 1, "season": 1,
 //   "episode": 2, "title": "…", "year": 2001, "poster_path": "/x.jpg",
-//   "note": "…" }, …] (series always by episode)
+//   "note": "…", "status": "check_id" }, …] (series always by episode).
+// "status": "check_id" (or a note saying Reborn has the same file under
+// another id) puts it in «Revisar id» instead of pending.
 import { readFileSync } from "node:fs";
 import { type Kind, Store } from "./db.ts";
 
@@ -28,10 +30,11 @@ const r = store.syncMissing(
     target: { kind: x.type as Kind, tmdbId: Number(x.tmdb_id), season: num(x.season), episode: num(x.episode) },
     info: { title: str(x.title), year: num(x.year), poster_path: str(x.poster_path) },
     note: str(x.note),
+    ...(x.status === "check_id" ? { otherId: true } : {}),
   })),
   dryRun,
 );
 store.close();
 console.log(
-  `${dryRun ? "(dry run) " : ""}${r.added} added, ${r.kept} kept, ${r.expanded} episodes from imported seasons or series, ${r.closed} closed (Reborn has them now)`,
+  `${dryRun ? "(dry run) " : ""}${r.added} added, ${r.kept} kept, ${r.expanded} episodes from imported seasons or series, ${r.closed} closed (Reborn has them now), ${r.checkId} to «Revisar id»`,
 );

@@ -40,6 +40,7 @@ export async function call(method, path, { auth, body } = {}) {
 export const STATUS = {
   pending: ["Pendiente", "warn"],
   in_progress: ["En curso", "accent"],
+  check_id: ["Revisar id", "info"],
   done: ["Hecha", "good"],
   rejected: ["No aceptada", "bad"],
 };
