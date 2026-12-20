@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
-import { type App, ASKS_PER_DAY, createApp, Limiter, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { type App, ASKS_PER_DAY, createApp, Limiter, parseCatalogQuery, REPORTS_PER_DAY, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
 import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
@@ -98,7 +98,7 @@ function fakeReborn(): Server {
       return;
     }
     const p = (k: string) => u.searchParams.get(k);
-    let items: { season?: number; episode?: number }[] = [];
+    let items: { season?: number; episode?: number; tmdb?: string | null; name?: string; cat?: string }[] = [];
     if (p("t") === "movie" && p("tmdbid") === "78") items = [{}];
     if (p("t") === "tvsearch" && p("tmdbid") === "1399") {
       items = [{ season: 1 }, { season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 2, episode: 3 }];
@@ -111,6 +111,16 @@ function fakeReborn(): Server {
       );
       if (p("season") !== null) items = items.filter((i) => i.season === Number(p("season")));
     }
+    if (p("t") === "search") {
+      const q = (p("q") ?? "").toLowerCase();
+      const all = [
+        { tmdb: "78", cat: "2040", name: "Blade.Runner.1982.Final.Cut.1080p & co" },
+        { tmdb: null, cat: "2040", name: "Blade.Runner.sin.tmdb.720p" },
+        { tmdb: "1399", cat: "5040", name: "Juego.de.tronos.S02E02.1080p", season: 2, episode: 2 },
+        { tmdb: "1399", cat: "5040", name: "Juego.de.tronos.S01.720p", season: 1 },
+      ];
+      items = all.filter((i) => i.name.toLowerCase().includes(q) && (!p("cat") || i.cat[0] === p("cat")![0]));
+    }
     const offset = Number(p("offset") ?? 0);
     const page = items.slice(offset, offset + Number(p("limit") ?? 100));
     const attr = (n: string, v: string) => `<newznab:attr name="${n}" value="${v}"/>`;
@@ -118,7 +128,7 @@ function fakeReborn(): Server {
     res.end(
       `<?xml version="1.0"?><rss><channel><newznab:response offset="${offset}" total="${items.length}"/>` +
         page
-          .map((i) => `<item><title>x</title>${attr("tmdbid", p("tmdbid")!)}${i.season !== undefined ? attr("season", `S${String(i.season).padStart(2, "0")}`) : ""}${i.episode !== undefined ? attr("episode", `E${String(i.episode).padStart(2, "0")}`) : ""}</item>`)
+          .map((i, n) => `<item><title>${(i.name ?? "x").replace(/&/g, "&amp;")}</title><guid isPermaLink="false">g${offset + n}-${i.name ?? p("tmdbid")}</guid>${attr("category", i.cat ?? "2000")}${(i.tmdb === undefined ? p("tmdbid") : i.tmdb) ? attr("tmdbid", (i.tmdb ?? p("tmdbid"))!) : ""}${i.season !== undefined ? attr("season", `S${String(i.season).padStart(2, "0")}`) : ""}${i.episode !== undefined ? attr("episode", `E${String(i.episode).padStart(2, "0")}`) : ""}</item>`)
           .join("") +
         "</channel></rss>",
     );
@@ -181,7 +191,7 @@ describe("with TMDB", () => {
   after(() => stop(e));
 
   test("pages are served with a strict CSP", async () => {
-    for (const p of ["/", "/admin", "/app.js", "/admin.js", "/common.js", "/style.css", "/logo.png", "/favicon.png"]) {
+    for (const p of ["/", "/admin", "/app.js", "/reports.js", "/admin.js", "/common.js", "/style.css", "/logo.png", "/favicon.png"]) {
       const r = await fetch(e.base + p);
       assert.equal(r.status, 200, p);
       assert.match(r.headers.get("content-security-policy")!, /script-src 'self'/);
@@ -205,7 +215,7 @@ describe("with TMDB", () => {
   });
 
   test("anyone searches, asks and votes; collaborators decide", async () => {
-    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: false });
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: false, reports: true, catalog: false });
     const s = await req(e.base, "GET", "/api/search?type=movie&q=Blade");
     assert.equal(s.status, 200);
     assert.equal(s.body.results.length, 2, "results without an id are dropped");
@@ -374,7 +384,7 @@ describe("titles already in Reborn", () => {
   const ask = (body: object, from: string) => req(e.base, "POST", "/api/requests", { body, from });
 
   test("show as available and cannot be asked for", async () => {
-    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: true });
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: true, reports: true, catalog: true });
     assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=movie&ids=78,335984")).body, { have: { 78: true, 335984: false } });
     assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=series&ids=1399")).body, { have: { 1399: true } });
     assert.equal((await req(e.base, "GET", "/api/reborn?type=movie&ids=")).status, 400);
@@ -901,4 +911,184 @@ test("a database from before «En curso» keeps its requests and tokens", () => 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("reports of what Reborn has", () => {
+  let e: Env;
+  let rb: Server;
+  before(async () => {
+    rb = fakeReborn();
+    e = await start(true, fakeBase, true, await listen(rb));
+  });
+  after(async () => {
+    await stop(e);
+    await new Promise((ok) => rb.close(ok));
+  });
+  const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+  const ANA = "wkr_" + "e".repeat(43);
+  const LUIS = "wkr_" + "f".repeat(43);
+  const report = (body: object, from: string) => req(e.base, "POST", "/api/reports", { body, from });
+
+  const pick = async (q: string, name: string, type?: string) => {
+    const r = await req(e.base, "GET", `/api/catalog?${new URLSearchParams({ q, ...(type ? { type } : {}) })}`, { from: "10.6.9.9" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const it = r.body.items.find((i: { name: string }) => i.name === name);
+    assert.ok(it, `${name} in ${JSON.stringify(r.body.items)}`);
+    return it as { id: string; kind: string; tmdb_id: number; season: number | null; episode: number | null };
+  };
+
+  test("anyone picks a version from Reborn's catalog and reports it; the same problem adds «a mí también»", async () => {
+    // the catalog search: only versions with a TMDB id, by kind
+    const found = await req(e.base, "GET", "/api/catalog?q=blade", { from: "10.6.9.9" });
+    assert.deepEqual(found.body.items.map((i: { name: string }) => i.name), ["Blade.Runner.1982.Final.Cut.1080p & co"]);
+    assert.equal(found.body.items[0].kind, "movie");
+    assert.equal(found.body.items[0].tmdb_id, 78);
+    assert.equal((await req(e.base, "GET", "/api/catalog?q=b")).status, 400);
+    const series = await req(e.base, "GET", "/api/catalog?q=tronos&type=series", { from: "10.6.9.9" });
+    assert.deepEqual(series.body.items.map((i: { season: number; episode: number | null }) => [i.season, i.episode]), [[2, 2], [1, null]]);
+    assert.equal((await req(e.base, "GET", "/api/catalog?q=tronos&type=movie", { from: "10.6.9.9" })).body.items.length, 0);
+
+    const film = await pick("blade", "Blade.Runner.1982.Final.Cut.1080p & co");
+    const r = await report({ release_id: film.id, reason: "advert", detail: "sale el anuncio en bucle", nick: "Eva", type: "series", tmdb_id: 1 }, "10.6.0.1");
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(r.body.report.status, "open");
+    assert.equal(r.body.report.type, "movie", "the version says what it is, not the client");
+    assert.equal(r.body.report.tmdb_id, 78);
+    assert.equal(r.body.report.title, "Blade Runner", "title from TMDB");
+    assert.equal(r.body.report.release, "Blade.Runner.1982.Final.Cut.1080p & co");
+    assert.equal(r.body.report.release_id, film.id);
+    const id = r.body.report.id as number;
+    assert.equal((await report({ release_id: "nope", reason: "advert" }, "10.6.0.1")).body.code, "search_again");
+
+    // by TMDB id too (only what Reborn has)
+    const none = await report({ type: "movie", tmdb_id: 335984, reason: "unavailable" }, "10.6.0.1");
+    assert.equal(none.status, 409);
+    assert.equal(none.body.code, "not_in_reborn");
+    assert.equal((await report({ type: "series", tmdb_id: 1399, season: 2, episode: 5, reason: "audio" }, "10.6.0.1")).body.code, "not_in_reborn");
+    // bad input
+    assert.equal((await report({ release_id: film.id, reason: "nope" }, "10.6.0.1")).status, 400);
+    assert.equal((await report({ release_id: film.id, reason: "other" }, "10.6.0.1")).status, 400, "«Otro» needs a detail");
+
+    // the same version and problem from someone else counts once per address
+    const again = await report({ release_id: film.id, reason: "advert" }, "10.6.0.2");
+    assert.equal(again.status, 200);
+    assert.equal(again.body.created, false);
+    assert.equal(again.body.counted, true);
+    assert.equal(again.body.report.id, id);
+    assert.equal(again.body.report.votes, 2);
+    assert.equal((await report({ release_id: film.id, reason: "advert" }, "10.6.0.2")).body.counted, false);
+    const v = await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.3" });
+    assert.equal(v.status, 200);
+    assert.equal(v.body.counted, true);
+    assert.equal(v.body.report.votes, 3);
+    assert.equal((await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.3" })).body.counted, false);
+    assert.equal((await req(e.base, "POST", "/api/reports/99999/vote", { from: "10.6.0.3" })).status, 404);
+
+    // another reason, «Otro», or the whole film without a version are their own reports
+    assert.equal((await report({ release_id: film.id, reason: "subtitles" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ release_id: film.id, reason: "other", detail: "uno" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ release_id: film.id, reason: "other", detail: "dos" }, "10.6.0.4")).status, 201);
+    assert.equal((await report({ type: "movie", tmdb_id: 78, reason: "advert" }, "10.6.0.4")).status, 201);
+    // an episode and a season pack of a series
+    const ep = await pick("tronos", "Juego.de.tronos.S02E02.1080p");
+    const ep2 = await report({ release_id: ep.id, reason: "wrong" }, "10.6.0.5");
+    assert.equal(ep2.status, 201);
+    assert.deepEqual([ep2.body.report.type, ep2.body.report.season, ep2.body.report.episode], ["series", 2, 2]);
+    const pack = await pick("tronos", "Juego.de.tronos.S01.720p");
+    const s1 = await report({ release_id: pack.id, reason: "quality" }, "10.6.0.5");
+    assert.deepEqual([s1.body.report.season, s1.body.report.episode], [1, null]);
+
+    // something not in the catalog (or no title at all): its own report, with a detail
+    assert.equal((await report({ untitled: true, reason: "unavailable" }, "10.6.0.5")).status, 400, "a detail is needed");
+    const free = await report({ untitled: true, subject: "Los Simpson T35", reason: "unavailable", detail: "No aparece en el catálogo aunque se subió" }, "10.6.0.5");
+    assert.equal(free.status, 201);
+    assert.equal(free.body.report.type, null);
+    assert.equal(free.body.report.tmdb_id, null);
+    assert.equal(free.body.report.title, "Los Simpson T35");
+    assert.equal((await report({ untitled: true, subject: "Los Simpson T35", reason: "unavailable", detail: "otra vez" }, "10.6.0.6")).body.created, true);
+    assert.equal((await req(e.base, "POST", `/api/reports/${free.body.report.id}/vote`, { from: "10.6.0.7" })).body.counted, true);
+
+    const list = await req(e.base, "GET", "/api/reports");
+    assert.equal(list.status, 200);
+    assert.equal(list.body.total, 9);
+    assert.equal(list.body.items[0].id, id, "most voted first");
+    assert.equal(list.body.items[0].mine, undefined);
+    assert.equal((await req(e.base, "GET", "/api/reports?type=series")).body.total, 2);
+    assert.equal((await req(e.base, "GET", "/api/reports?q=1080p")).body.total, 5, "the version is searched too");
+    assert.equal((await req(e.base, "GET", "/api/reports?q=simpson")).body.total, 2);
+    assert.equal((await req(e.base, "GET", "/api/reports?status=resolved")).body.total, 0);
+  });
+
+  test("collaborators and uploaders review, resolve or dismiss; someone else's review is theirs", async () => {
+    e.store.replaceWorkers([
+      { id: "w-ana", nick: "ana", token_hash: sha(ANA) },
+      { id: "w-luis", nick: "luis", token_hash: sha(LUIS) },
+    ]);
+    const film = await pick("blade", "Blade.Runner.1982.Final.Cut.1080p & co");
+    const id = e.store.findActiveReport({ kind: "movie", tmdbId: 78, season: null, episode: null }, "advert", film.id)!.id;
+    const set = (auth: string | undefined, st: string, note?: string) =>
+      req(e.base, "POST", `/api/reports/${id}/status`, { auth, body: note === undefined ? { status: st } : { status: st, note } });
+    assert.equal((await set(undefined, "resolved")).status, 401);
+    assert.equal((await set(ANA, "nope")).status, 400);
+    assert.equal((await set(ANA, "in_review")).status, 204);
+    assert.equal(e.store.getReport(id)!.handled_by, "ana");
+    const mine = await req(e.base, "GET", "/api/reports", { auth: ANA });
+    assert.equal(mine.body.items.find((x: { id: number }) => x.id === id).mine, true);
+    assert.equal(mine.body.items[0].id, id, "«En revisión» first");
+    const taken = await set(LUIS, "dismissed");
+    assert.equal(taken.status, 409);
+    assert.equal(taken.body.code, "taken");
+    assert.equal((await set(ANA, "resolved", "retirado el NZB con anuncio")).status, 204);
+    const done = e.store.getReport(id)!;
+    assert.equal(done.status, "resolved");
+    assert.equal(done.note, "retirado el NZB con anuncio");
+    assert.equal((await req(e.base, "POST", `/api/reports/${id}/vote`, { from: "10.6.0.9" })).body.counted, false, "closed: no more «a mí también»");
+    assert.equal((await req(e.base, "GET", "/api/reports?status=resolved")).body.items[0].note, "retirado el NZB con anuncio");
+
+    // once resolved, the same problem is a new report; the old one cannot be reopened beside it
+    const fresh = await report({ release_id: film.id, reason: "advert" }, "10.6.0.10");
+    assert.equal(fresh.status, 201);
+    assert.notEqual(fresh.body.report.id, id);
+    assert.equal((await set(LUIS, "open")).status, 400);
+
+    // the admin sees them all, changes any and deletes
+    const admin = await adminSession(e.base);
+    const all = await req(e.base, "GET", "/api/admin/reports?status=all", { auth: admin });
+    assert.equal(all.status, 200);
+    assert.equal(all.body.total, 10);
+    assert.equal(all.body.active, 9);
+    assert.equal((await req(e.base, "GET", "/api/admin/reports")).status, 401);
+    assert.equal((await req(e.base, "POST", `/api/reports/${fresh.body.report.id}/status`, { auth: LUIS, body: { status: "in_review" } })).status, 204);
+    assert.equal((await req(e.base, "POST", `/api/admin/reports/${fresh.body.report.id}`, { auth: admin, body: { status: "dismissed", note: "duplicado" } })).status, 204);
+    assert.equal(e.store.getReport(fresh.body.report.id)!.status, "dismissed");
+    assert.equal((await req(e.base, "DELETE", `/api/admin/reports/${id}`, { auth: admin })).status, 204);
+    assert.equal(e.store.getReport(id), null);
+    assert.equal((await req(e.base, "DELETE", `/api/admin/reports/${id}`, { auth: admin })).status, 404);
+  });
+
+  test("reports are limited per address and day", async () => {
+    for (let i = 0; i < REPORTS_PER_DAY; i++) await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
+    const r = await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
+    assert.equal(r.status, 429);
+    assert.equal((await req(e.base, "GET", "/api/info")).body.reports, true);
+  });
+});
+
+describe("catalog searches", () => {
+  const p = parseCatalogQuery;
+  test("takes the episode, year and quality out of the title", () => {
+    assert.deepEqual(p("the bear s03e02"), { title: "the bear", season: 3, episode: 2, year: null, resolution: null });
+    assert.deepEqual(p("The.Bear.S03E02.1080p"), { title: "The Bear", season: 3, episode: 2, year: null, resolution: "1080p" });
+    assert.deepEqual(p("bear 3x02"), { title: "bear", season: 3, episode: 2, year: null, resolution: null });
+    assert.deepEqual(p("los simpson temporada 35"), { title: "los simpson", season: 35, episode: null, year: null, resolution: null });
+    assert.deepEqual(p("Breaking Bad S05"), { title: "Breaking Bad", season: 5, episode: null, year: null, resolution: null });
+    assert.deepEqual(p("dune 2021 4k"), { title: "dune", season: null, episode: null, year: 2021, resolution: "2160p" });
+    assert.deepEqual(p("Dune (1984)"), { title: "Dune", season: null, episode: null, year: 1984, resolution: null });
+  });
+  test("keeps a number that is the title", () => {
+    assert.deepEqual(p("1917"), { title: "1917", season: null, episode: null, year: null, resolution: null });
+    assert.equal(p("1917 1080p").title, "1917");
+    assert.equal(p("Superman").title, "Superman");
+    assert.equal(p("Salvar al soldado Ryan").season, null);
+  });
 });

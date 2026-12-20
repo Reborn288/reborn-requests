@@ -16,6 +16,12 @@
         <button id="logout" class="secondary hidden" type="button">Salir</button>
       </header>
 
+      <nav class="seg views" role="tablist" aria-label="Sección">
+        <button type="button" role="tab" data-view="requests" aria-pressed="true" aria-selected="true">Peticiones</button>
+        <button type="button" role="tab" data-view="reports" aria-pressed="false" aria-selected="false">Reportes</button>
+      </nav>
+
+      <section id="view-requests">
       <div class="card">
         <h1>Pide una película o serie</h1>
         <p class="muted small">Cualquiera puede pedir y votar. Los colaboradores revisan cada petición; pedir algo no garantiza que se consiga.</p>
@@ -93,9 +99,79 @@
         <div id="list" class="grid"></div>
         <button id="list-more" type="button" class="outline mt hidden">Mostrar más</button>
       </div>
+      </section>
+
+      <section id="view-reports" class="hidden">
+      <div class="card">
+        <h1>Reporta un problema</h1>
+        <p class="muted small">¿Algo que ya está en Reborn no funciona? Búscalo en el catálogo, elige la versión que falla y di qué le pasa. Si es lo mismo que ya ha reportado otra persona, tu reporte suma a ese.</p>
+        <div class="row spaced">
+          <div class="seg" role="group" aria-label="Tipo">
+            <button type="button" data-rkind="" aria-pressed="true">Todo</button>
+            <button type="button" data-rkind="movie" aria-pressed="false">Películas</button>
+            <button type="button" data-rkind="series" aria-pressed="false">Series</button>
+          </div>
+        </div>
+        <div id="r-search-box" class="ac">
+          <input id="rq" maxlength="100" placeholder="Busca en el catálogo de Reborn: título, año, S01E02, 1080p…" aria-label="Buscar en el catálogo de Reborn" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="r-suggest" aria-expanded="false" />
+          <ul id="r-suggest" class="suggest catalog hidden" role="listbox"></ul>
+        </div>
+        <p id="r-no-catalog" class="muted small hidden">El buscador del catálogo no está disponible ahora mismo, pero puedes reportarlo sin título.</p>
+        <button id="r-untitled" type="button" class="outline mt">¿No está en el catálogo o es otra cosa? Reportar sin título</button>
+
+        <div id="r-pick" class="pick hidden">
+          <div class="pick-body">
+            <div class="row"><div id="r-pick-title" class="t grow"></div><button id="r-pick-close" type="button" class="secondary" aria-label="Cerrar">✕</button></div>
+            <div id="r-pick-sub" class="muted small"></div>
+            <div id="r-pick-release" class="release muted"></div>
+            <div id="r-subject-box" class="hidden">
+              <label for="r-subject">De qué trata (opcional: el título que buscabas, la versión, la parte de la app…)</label>
+              <input id="r-subject" maxlength="200" autocomplete="off" />
+            </div>
+            <div class="narrow">
+              <label for="r-reason">Motivo</label>
+              <select id="r-reason"></select>
+            </div>
+            <div>
+              <label for="r-detail">Qué pasa exactamente <span id="r-detail-req">(opcional)</span></label>
+              <textarea id="r-detail" maxlength="500" rows="3"></textarea>
+            </div>
+            <button id="r-send" type="button">Enviar reporte</button>
+          </div>
+        </div>
+
+        <div class="mt">
+          <label for="r-nick">Tu nombre o apodo (opcional, se muestra en la lista)</label>
+          <input id="r-nick" maxlength="32" autocomplete="nickname" />
+        </div>
+        <div id="r-msg"></div>
+      </div>
+
+      <div class="card">
+        <div class="row head-row">
+          <h2>Reportes <span id="r-count" class="muted small"></span></h2>
+          <div class="seg" role="group" aria-label="Tipo">
+            <button type="button" data-r-type="" aria-pressed="true">Todo</button>
+            <button type="button" data-r-type="movie" aria-pressed="false">Películas</button>
+            <button type="button" data-r-type="series" aria-pressed="false">Series</button>
+          </div>
+          <div class="seg" role="group" aria-label="Lista">
+            <button type="button" data-r-list="active" aria-pressed="true">Activos</button>
+            <button type="button" data-r-list="resolved" aria-pressed="false">Resueltos</button>
+            <button type="button" data-r-list="dismissed" aria-pressed="false">Descartados</button>
+          </div>
+        </div>
+        <div class="row mt">
+          <input id="r-q" class="grow" maxlength="100" type="search" placeholder="Filtrar por título o versión..." aria-label="Filtrar reportes" />
+        </div>
+        <div id="r-list-msg"></div>
+        <ul id="r-list" class="list reports"></ul>
+        <button id="r-more" type="button" class="outline mt hidden">Mostrar más</button>
+      </div>
+      </section>
 
       <details id="collab" class="card">
-        <summary class="muted small">¿Eres colaborador o subidor? Entra con tu token para gestionar peticiones</summary>
+        <summary class="muted small">¿Eres colaborador o subidor? Entra con tu token para gestionar peticiones y reportes</summary>
         <form id="login-form" class="row mt">
           <input id="token" class="grow" type="password" autocomplete="off" placeholder="rq_… o wkr_…" aria-label="Token de colaborador o subidor" required />
           <button type="submit">Entrar</button>

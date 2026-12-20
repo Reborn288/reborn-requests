@@ -3,6 +3,7 @@
 // or one episode, and asks; and votes on what others asked for. With a
 // collaborator token, each request also gets Accept / Done / Reject.
 import { ApiError, call, chip, el, notice, poster, statusChip, titleOf } from "./common.js";
+import { initReports, refreshReports, setReportsInfo, showReports } from "./reports.js";
 
 const TOKEN_KEY = "reborn.requests.token";
 const NICK_KEY = "reborn.requests.nick";
@@ -47,6 +48,7 @@ function setCollaborator(m) {
   const canReject = !!m && !m.uploader;
   $("tab-rejected").classList.toggle("hidden", !canReject);
   if (!canReject && listKind === "rejected") selectList("open");
+  refreshReports();
 }
 
 function logout() {
@@ -729,7 +731,28 @@ function parseTmdb(text) {
 const digits = (input, max) => input.addEventListener("input", () => (input.value = input.value.replace(/\D/g, "").slice(0, max)));
 const numOrNull = (v) => (v.trim() === "" ? null : Number(v));
 
+// ───── sections: «Peticiones» and «Reportes» (#reportes) ─────
+
+function showView(v) {
+  for (const o of document.querySelectorAll("[data-view]")) {
+    o.setAttribute("aria-pressed", String(o.dataset.view === v));
+    o.setAttribute("aria-selected", String(o.dataset.view === v));
+  }
+  $("view-requests").classList.toggle("hidden", v !== "requests");
+  $("view-reports").classList.toggle("hidden", v !== "reports");
+  if (v === "reports") showReports();
+}
+
 // ───── wiring ─────
+
+initReports({ token: () => token, me: () => me, logout });
+for (const b of document.querySelectorAll("[data-view]")) {
+  b.addEventListener("click", () => {
+    history.replaceState(null, "", b.dataset.view === "reports" ? "#reportes" : location.pathname);
+    showView(b.dataset.view);
+  });
+}
+window.addEventListener("hashchange", () => showView(location.hash === "#reportes" ? "reports" : "requests"));
 
 $("nick").value = localStorage.getItem(NICK_KEY) ?? "";
 $("login-form").addEventListener("submit", async (e) => {
@@ -844,8 +867,12 @@ $("link-form").addEventListener("submit", async (e) => {
 call("GET", "/api/info")
   .then((i) => {
     rebornOn = !!i.reborn;
+    setReportsInfo(i);
     $("search-box").classList.toggle("hidden", !i.search);
     $("link-form").classList.toggle("hidden", i.search);
   })
   .catch(() => $("link-form").classList.remove("hidden"));
-checkToken().then(() => loadList());
+checkToken().then(() => {
+  loadList();
+  if (location.hash === "#reportes") showView("reports");
+});
