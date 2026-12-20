@@ -40,6 +40,12 @@ function fakeTmdb(): Server {
               ]
             : [],
         });
+      case "/3/find/tt0083658":
+        return json(200, u.searchParams.get("external_source") === "imdb_id" ? { movie_results: [{ id: 78 }], tv_results: [] } : {});
+      case "/3/find/tt0944947":
+        return json(200, { movie_results: [], tv_results: [{ id: 1399 }] });
+      case "/3/find/tt0000001":
+        return json(200, { movie_results: [], tv_results: [] });
       case "/3/search/tv":
         return json(200, { results: [{ id: 1399, name: "Juego de tronos", first_air_date: "2011-04-17" }] });
       case "/3/movie/78":
@@ -1123,6 +1129,64 @@ describe("reports of what Reborn has", () => {
     const r = await report({ type: "movie", tmdb_id: 78, reason: "quality" }, "10.6.1.1");
     assert.equal(r.status, 429);
     assert.equal((await req(e.base, "GET", "/api/info")).body.reports, true);
+  });
+});
+
+describe("search by IMDb or TMDB id", () => {
+  let e: Env;
+  let rb: Server;
+  before(async () => {
+    rb = fakeReborn();
+    e = await start(true, fakeBase, true, await listen(rb));
+  });
+  after(async () => {
+    await stop(e);
+    await new Promise((ok) => rb.close(ok));
+  });
+  const ids = (r: { body: { results: { tmdb_id: number }[] } }) => r.body.results.map((x) => x.tmdb_id);
+
+  test("asking: an IMDb id, a TMDB id or link, or a number that may be a title", async () => {
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=tt0083658", { from: "10.8.0.1" })), [78]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=https%3A%2F%2Fwww.imdb.com%2Fes-es%2Ftitle%2Ftt0083658%2F", { from: "10.8.0.1" })), [78]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=series&q=TT0944947", { from: "10.8.0.1" })), [1399]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=tmdb%3A78", { from: "10.8.0.2" })), [78]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=https%3A%2F%2Fwww.themoviedb.org%2Fmovie%2F78-blade-runner", { from: "10.8.0.2" })), [78]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=series&q=https%3A%2F%2Fwww.themoviedb.org%2Fmovie%2F78", { from: "10.8.0.2" })), [], "a film link is not a series");
+    // a bare number: the TMDB id first, then the title search
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=78", { from: "10.8.0.3" })), [78]);
+    assert.deepEqual(ids(await req(e.base, "GET", "/api/search?type=movie&q=tt0000001", { from: "10.8.0.3" })), []);
+  });
+
+  test("lists of requests and reports, and Reborn's catalog, take an id too", async () => {
+    // (Reborn has both, so they are imported rather than asked)
+    e.store.importMissing("Moria", [
+      { target: { kind: "movie", tmdbId: 78, season: null, episode: null }, info: { title: "Blade Runner", year: 1982, poster_path: null }, note: null },
+      { target: { kind: "series", tmdbId: 1399, season: 3, episode: 1 }, info: { title: "Juego de tronos", year: 2011, poster_path: null }, note: null },
+    ]);
+    const titles = async (q: string, type = "") =>
+      (await req(e.base, "GET", `/api/titles?${new URLSearchParams({ q, ...(type ? { type } : {}) })}`, { from: "10.8.1.2" })).body.items.map((x: { tmdb_id: number }) => x.tmdb_id);
+    assert.deepEqual(await titles("tt0083658"), [78]);
+    assert.deepEqual(await titles("tt0944947"), [1399]);
+    assert.deepEqual(await titles("1399"), [1399]);
+    assert.deepEqual(await titles("1399", "movie"), []);
+    assert.deepEqual(await titles("blade"), [78], "text as before");
+    const list = await req(e.base, "GET", "/api/requests?q=tt0083658", { from: "10.8.1.2" });
+    assert.deepEqual(list.body.items.map((x: { tmdb_id: number }) => x.tmdb_id), [78]);
+
+    // Reborn's catalog by id: every version of that title
+    const cat = await req(e.base, "GET", "/api/catalog?q=tt0944947", { from: "10.8.1.3" });
+    assert.equal(cat.status, 200, JSON.stringify(cat.body));
+    assert.equal(cat.body.items.length, 4);
+    assert.ok(cat.body.items.every((i: { tmdb_id: number }) => i.tmdb_id === 1399));
+    const film = await req(e.base, "GET", "/api/catalog?q=78&type=movie", { from: "10.8.1.3" });
+    assert.deepEqual(film.body.items.map((i: { tmdb_id: number }) => i.tmdb_id), [78]);
+
+    // a report picked by id, then found by id
+    const r = await req(e.base, "POST", "/api/reports", { body: { reason: "advert", release_id: film.body.items[0].id }, from: "10.8.1.4" });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    const reports = await req(e.base, "GET", "/api/reports?q=tt0083658", { from: "10.8.1.4" });
+    assert.deepEqual(reports.body.items.map((x: { tmdb_id: number }) => x.tmdb_id), [78]);
+    assert.equal((await req(e.base, "GET", "/api/reports?q=tt0944947", { from: "10.8.1.4" })).body.items.length, 0);
   });
 });
 

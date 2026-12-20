@@ -779,7 +779,7 @@ for (const b of document.querySelectorAll("[data-kind]")) {
     kind = b.dataset.kind;
     for (const o of document.querySelectorAll("[data-kind]")) o.setAttribute("aria-pressed", String(o === b));
     $("manual-series").classList.toggle("hidden", kind !== "series");
-    $("q").placeholder = kind === "series" ? "Escribe el nombre de la serie" : "Escribe un título, p. ej. Blade Runner";
+    $("q").placeholder = kind === "series" ? "Escribe el nombre de la serie o su id de IMDb (tt…) o TMDB" : "Escribe un título, p. ej. Blade Runner, o su id de IMDb (tt…) o TMDB";
     closePick();
     closeSuggest();
     suggestions = [];
